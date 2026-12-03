@@ -1,0 +1,28 @@
+# Local documentation
+/docs/
+/AGENTS.md
+
+# Read-only reference repositories; dataset copies live under /datasets/.
+/开源方案参考/
+
+# Local Python environment and generated files
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# Credentials (templates may be versioned)
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Evaluation outputs; input datasets remain versionable
+/eval/outputs/

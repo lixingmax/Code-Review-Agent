@@ -1,0 +1,27 @@
+# Copy to review_agent.toml. Environment variables and .env take precedence.
+# Put credentials in .env rather than this file.
+max_tokens_budget = 200000
+max_rounds = 12
+context_window = 64000
+max_concurrency = 4
+enable_static_scan = true
+enable_critic = true
+
+[filters]
+include = []
+exclude = []
+max_diff_chars = 100000
+# Sensitive-file blocking is mandatory and is not configurable here.
+
+# Optional external MCP server; no server is launched by loading configuration.
+# [mcp_servers.issues]
+# transport = "stdio"
+# command = "python"
+# args = ["-m", "review_agent.mcp.example_issue_server"]
+# allowed_tools = ["get_github_issue"]
+# timeout_seconds = 15
+
+# [mcp_servers.remote]
+# transport = "streamable_http"
+# url = "http://localhost:8000/mcp"
+# allowed_tools = ["lookup_requirement"]
