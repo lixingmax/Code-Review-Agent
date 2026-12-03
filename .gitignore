@@ -26,3 +26,6 @@ dist/
 
 # Evaluation outputs; input datasets remain versionable
 /eval/outputs/
+
+# 本地 VS Code 配置
+/.vscode/
