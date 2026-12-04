@@ -39,6 +39,7 @@ class PublishResult(DataModel):
     summary_action: SummaryAction
     summary_body: str
     inline_previews: list[InlinePreview] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
 
 
 def file_diffs_from_pull_files(files: list[PullFile]) -> list[FileDiff]:
@@ -109,11 +110,13 @@ def filter_existing(
 
 
 def _overlaps_existing(comment: ResolvedComment, existing: ReviewComment) -> bool:
+    if COMMENT_MARKER not in existing.body or existing.line is None:
+        return False
     if existing.path.replace("\\", "/") != comment.path:
         return False
     if comment.start_line is None or comment.end_line is None:
         return False
-    end = existing.line if existing.line is not None else existing.original_line
+    end = existing.line
     start = existing.start_line if existing.start_line is not None else end
     if start is None or end is None:
         return False
@@ -182,8 +185,14 @@ def render_summary_body(
         ),
         "",
     ]
-    if not overflow:
-        empty = "全部问题均已作为行级评论发布。" if inline_posted else "本次未发现需要报告的问题。"
+    if stats.errors:
+        lines.extend(["审查未完整完成，以下结果仅供参考：", *[f"- {e}" for e in stats.errors], ""])
+    if not overflow and not stats.errors:
+        empty = (
+            "全部问题均已作为行级评论发布。" if inline_posted
+            else "已有问题已在之前的评论中报告。" if skipped_duplicates
+            else "本次未发现需要报告的问题。"
+        )
         lines.append(empty)
     for comment in overflow:
         lines.extend(
@@ -226,19 +235,30 @@ async def _post_reviews(
     pr: PullRequestMeta,
     comments: list[ResolvedComment],
 ) -> tuple[list[ResolvedComment], list[ResolvedComment]]:
-    """Post one batched review; on 422 bisect to find offenders without giving up."""
+    """On 422 validate in disposable drafts, then publish one valid batch."""
     posted: list[ResolvedComment] = []
     demoted: list[ResolvedComment] = []
+    if not comments:
+        return posted, demoted
+    try:
+        await client.create_review(
+            pr.number, commit_id=pr.head_sha, comments=[_payload(c) for c in comments]
+        )
+        return comments, demoted
+    except GitHubValidationError:
+        pass
 
     async def attempt(batch: list[ResolvedComment]) -> None:
         if not batch:
             return
         try:
-            await client.create_review(
+            draft = await client.create_review(
                 pr.number,
                 commit_id=pr.head_sha,
                 comments=[_payload(comment) for comment in batch],
+                pending=True,
             )
+            await client.delete_pending_review(pr.number, int(draft["id"]))
             posted.extend(batch)
         except GitHubValidationError:
             if len(batch) == 1:
@@ -255,6 +275,15 @@ async def _post_reviews(
             await attempt(batch[middle:])
 
     await attempt(comments)
+    if posted:
+        try:
+            await client.create_review(
+                pr.number, commit_id=pr.head_sha, comments=[_payload(c) for c in posted]
+            )
+        except GitHubValidationError:
+            # The PR may have changed between validation and final publication.
+            demoted.extend(posted)
+            posted = []
     return posted, demoted
 
 
@@ -315,4 +344,5 @@ async def publish_report(
         summary_action=action,
         summary_body=summary_body,
         inline_previews=previews,
+        errors=list(report.stats.errors),
     )

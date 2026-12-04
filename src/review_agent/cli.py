@@ -146,6 +146,8 @@ def github(
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         console.print(Text(str(exc), style="red"))
         raise typer.Exit(2) from None
+    if result.errors:
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":

@@ -201,7 +201,7 @@ class GitHubClient:
                     method, url, headers=headers, json=json, params=params
                 )
             except httpx.TransportError as exc:
-                if attempt > self._max_retries:
+                if method != "GET" or attempt > self._max_retries:
                     raise GitHubAPIError(0, f"network error: {type(exc).__name__}") from exc
                 await asyncio.sleep(self._backoff * 2 ** (attempt - 1))
                 continue
@@ -270,16 +270,22 @@ class GitHubClient:
         commit_id: str,
         comments: list[dict[str, Any]],
         body: str = "",
+        pending: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "commit_id": commit_id,
-            "event": "COMMENT",
             "comments": comments,
         }
+        if not pending:
+            payload["event"] = "COMMENT"
         if body:
             payload["body"] = body
         data = await self._request("POST", f"/pulls/{number}/reviews", json=payload)
         return data if isinstance(data, dict) else {}
+
+    async def delete_pending_review(self, number: int, review_id: int) -> None:
+        """Remove a validation draft without publishing a review notification."""
+        await self._request("DELETE", f"/pulls/{number}/reviews/{review_id}")
 
     async def create_issue_comment(self, number: int, body: str) -> dict[str, Any]:
         data = await self._request("POST", f"/issues/{number}/comments", json={"body": body})

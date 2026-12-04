@@ -3,13 +3,18 @@
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
+from review_agent import cli
+from review_agent.config import Settings
 from review_agent.diff.parser import parse_diff
 from review_agent.github.client import (
+    GitHubAPIError,
     GitHubClient,
     GitHubValidationError,
     PullFile,
@@ -24,6 +29,7 @@ from review_agent.github.publisher import (
     partition_comments,
     publish_report,
     render_comment_body,
+    render_summary_body,
 )
 from review_agent.models import ResolvedComment, ReviewReport, RunStats
 
@@ -85,6 +91,8 @@ class FakeGitHub:
         self.reject_lines = reject_lines or set()
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
         self.reviews: list[list[dict[str, Any]]] = []
+        self.pending_reviews: dict[int, list[dict[str, Any]]] = {}
+        self.next_review_id = 1
         self.created_summaries: list[str] = []
         self.updated_summaries: list[tuple[int, str]] = []
 
@@ -105,8 +113,16 @@ class FakeGitHub:
             inline = body["comments"]
             if any(int(item["line"]) in self.reject_lines for item in inline):
                 return httpx.Response(422, json={"message": "Unprocessable Entity"})
-            self.reviews.append(inline)
-            return httpx.Response(201, json={"id": len(self.reviews)})
+            review_id = self.next_review_id
+            self.next_review_id += 1
+            if body.get("event") == "COMMENT":
+                self.reviews.append(inline)
+            else:
+                self.pending_reviews[review_id] = inline
+            return httpx.Response(201, json={"id": review_id})
+        if request.method == "DELETE" and "/pulls/1/reviews/" in path:
+            del self.pending_reviews[int(path.rsplit("/", 1)[-1])]
+            return httpx.Response(204)
         if request.method == "POST" and path.endswith("/issues/1/comments"):
             assert body is not None
             self.created_summaries.append(body["body"])
@@ -176,7 +192,7 @@ def test_suggestion_block_requires_valid_short_code() -> None:
 
 
 def test_filter_existing_uses_strict_iou_boundary() -> None:
-    existing = [ReviewComment(id=1, path="app.py", line=10, start_line=8, body="old")]
+    existing = [ReviewComment(id=1, path="app.py", line=10, start_line=8, body=COMMENT_MARKER)]
     fresh, skipped = filter_existing([comment("tight", start=8, end=10)], existing)
     assert [item.id for item in skipped] == ["tight"]
     assert fresh == []
@@ -185,7 +201,7 @@ def test_filter_existing_uses_strict_iou_boundary() -> None:
     assert [item.id for item in fresh] == ["wide"]
     assert skipped == []
 
-    single = [ReviewComment(id=2, path="app.py", line=2, body="old")]
+    single = [ReviewComment(id=2, path="app.py", line=2, body=COMMENT_MARKER)]
     fresh, skipped = filter_existing([comment("single", start=2, end=2)], single)
     assert fresh == [] and [item.id for item in skipped] == ["single"]
 
@@ -236,7 +252,7 @@ async def test_summary_comment_is_updated_in_place() -> None:
 @pytest.mark.asyncio
 async def test_existing_overlapping_comment_is_not_reposted() -> None:
     fake = FakeGitHub(
-        review_comments=[{"id": 5, "path": "app.py", "line": 2, "body": "previous finding"}]
+        review_comments=[{"id": 5, "path": "app.py", "line": 2, "body": COMMENT_MARKER}]
     )
     async with github_client(fake) as client:
         result = await publish_report(
@@ -324,3 +340,173 @@ async def test_client_retries_transient_get_errors() -> None:
         comments = await client.list_issue_comments(1)
     assert [item.body for item in comments] == ["hello"]
     assert responses == []
+
+
+def test_failed_review_summary_exposes_error_instead_of_clean_result() -> None:
+    body = render_summary_body(
+        stats=RunStats(errors=["LLM request failed"]), overflow=[], inline_posted=0
+    )
+
+    assert "LLM request failed" in body
+    assert "本次未发现需要报告的问题。" not in body
+
+
+@pytest.mark.parametrize(
+    "old_comment",
+    [
+        {"line": 2, "body": "Please rename this variable", "user": "alice"},
+        {"line": 2, "body": "Another bot's advice", "user": "other-bot[bot]"},
+        {
+            "line": None,
+            "original_line": 2,
+            "body": COMMENT_MARKER,
+            "user": "github-actions[bot]",
+        },
+    ],
+    ids=["human-comment", "unrelated-bot-comment", "outdated-agent-comment"],
+)
+@pytest.mark.asyncio
+async def test_unrelated_or_outdated_comments_do_not_suppress_new_finding(
+    old_comment: dict[str, Any],
+) -> None:
+    fake = FakeGitHub(review_comments=[{"id": 5, "path": "app.py", **old_comment}])
+    async with github_client(fake) as client:
+        result = await publish_report(
+            report(comment()), client=client, pr=PR, file_diffs=make_diffs()
+        )
+
+    assert result.inline_posted == 1
+    assert result.skipped_duplicates == 0
+    assert len(fake.reviews) == 1
+
+
+@pytest.mark.asyncio
+async def test_review_post_is_not_replayed_after_ambiguous_read_timeout() -> None:
+    accepted_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Simulate GitHub accepting the write before its response is lost.
+        accepted_requests.append(request)
+        if len(accepted_requests) == 1:
+            raise httpx.ReadTimeout("response lost after acceptance", request=request)
+        return httpx.Response(201, json={"id": 2})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = GitHubClient(
+            "token", repository="owner/repo", client=http, max_retries=1, backoff_seconds=0
+        )
+        try:
+            await client.create_review(
+                1, commit_id="head", comments=[{"path": "app.py", "line": 2}]
+            )
+        except GitHubAPIError:
+            pass
+
+    assert len(accepted_requests) == 1, "A lost POST response must not duplicate a review"
+
+
+@pytest.mark.asyncio
+async def test_422_recovery_keeps_valid_comments_in_one_published_review() -> None:
+    fake = FakeGitHub(reject_lines={23})
+    async with github_client(fake) as client:
+        result = await publish_report(
+            report(
+                comment("first", start=2), comment("second", start=21), comment("bad", start=23)
+            ),
+            client=client,
+            pr=PR,
+            file_diffs=make_diffs(),
+        )
+
+    assert result.inline_posted == 2
+    assert result.demoted == 1
+    assert {item["line"] for review in fake.reviews for item in review} == {2, 21}
+    assert len(fake.reviews) == 1, "422 recovery must not emit several Review notifications"
+    assert fake.pending_reviews == {}, "Validation drafts must be cleaned up"
+
+
+def test_github_command_returns_failure_when_review_pipeline_has_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    fake = FakeGitHub()
+    base_handler = fake.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/pulls/1"):
+            return httpx.Response(200, json=PR.model_dump())
+        return base_handler(request)
+
+    fake.handler = handler
+
+    async def failed_review(*args: Any, **kwargs: Any) -> ReviewReport:
+        return ReviewReport(stats=RunStats(errors=["LLM request failed"]))
+
+    monkeypatch.setattr(cli, "load_config", lambda: Settings(github_token="offline-token"))
+    monkeypatch.setattr(cli, "GitHubClient", lambda *args, **kwargs: github_client(fake))
+    monkeypatch.setattr(cli, "review_local", failed_review)
+
+    result = CliRunner().invoke(
+        cli.app, ["github", "--repo", "owner/repo", "--pr", "1", "--workspace", str(tmp_path)]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "LLM request failed" in result.output
+
+
+@pytest.mark.asyncio
+async def test_all_rejected_comments_go_to_summary_without_published_reviews() -> None:
+    fake = FakeGitHub(reject_lines={2, 21})
+    async with github_client(fake) as client:
+        result = await publish_report(
+            report(comment("first", start=2), comment("second", start=21)),
+            client=client, pr=PR, file_diffs=make_diffs(),
+        )
+    assert result.inline_posted == 0
+    assert result.demoted == 2
+    assert fake.reviews == []
+    assert fake.pending_reviews == {}
+    assert "问题 first" in result.summary_body and "问题 second" in result.summary_body
+
+
+@pytest.mark.asyncio
+async def test_pr_changes_after_draft_validation_demote_final_batch() -> None:
+    fake = FakeGitHub(reject_lines={23})
+    original_handler = fake.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = original_handler(request)
+        if request.method == "DELETE":
+            # Simulate the once-valid line disappearing before final submission.
+            fake.reject_lines.add(2)
+        return response
+
+    fake.handler = handler
+    async with github_client(fake) as client:
+        result = await publish_report(
+            report(comment("valid-before-push", start=2), comment("bad", start=23)),
+            client=client, pr=PR, file_diffs=make_diffs(),
+        )
+    assert result.inline_posted == 0
+    assert result.demoted == 2
+    assert fake.reviews == []
+    assert fake.pending_reviews == {}
+    assert "问题 valid-before-push" in result.summary_body
+
+
+@pytest.mark.asyncio
+async def test_get_can_retry_read_timeout_without_duplicating_writes() -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ReadTimeout("lost GET response", request=request)
+        return httpx.Response(200, json=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = GitHubClient(
+            "token", repository="owner/repo", client=http, max_retries=1, backoff_seconds=0
+        )
+        assert await client.list_issue_comments(1) == []
+    assert attempts == 2
