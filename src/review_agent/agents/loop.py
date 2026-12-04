@@ -7,7 +7,7 @@ from copy import deepcopy
 from typing import Any
 
 from review_agent.config import Settings
-from review_agent.llm.client import LLMClient, LLMResponse, Messages, ToolCall, estimate_tokens
+from review_agent.llm import LLMClient, LLMResponse, Messages, ToolCall, estimate_tokens
 from review_agent.models import RunStats
 from review_agent.tools.registry import ToolRegistry
 

@@ -10,7 +10,7 @@ from review_agent.config import Settings, load_config
 from review_agent.diff.filter import _sensitive, filter_diffs
 from review_agent.diff.parser import parse_diff
 from review_agent.diff.resolver import resolve_comment
-from review_agent.llm.client import LLMClient, OpenAIClient
+from review_agent.llm import LLMClient, create_llm_gateway
 from review_agent.models import FileDiff, ReviewReport, RunStats, SkippedFile
 from review_agent.tools.git_ops import GitRepo
 
@@ -70,7 +70,13 @@ async def review_local(
     if not files:
         report.stats.duration_seconds = time.monotonic() - started
         return report
-    client = llm if llm is not None else OpenAIClient(settings)
+    gateway = create_llm_gateway(settings) if llm is None else None
+    client: LLMClient
+    if gateway is not None:
+        client = gateway
+    else:
+        assert llm is not None
+        client = llm
     try:
         candidates, report.stats = await review_file_group(
             client,
@@ -82,7 +88,7 @@ async def review_local(
         )
         report.comments = [resolve_comment(candidate, files) for candidate in candidates]
     finally:
-        if llm is None and isinstance(client, OpenAIClient):
-            await client.aclose()
+        if gateway is not None:
+            await gateway.aclose()
         report.stats.duration_seconds = time.monotonic() - started
     return report

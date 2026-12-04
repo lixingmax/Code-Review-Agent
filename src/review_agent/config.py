@@ -89,6 +89,9 @@ class Settings(BaseSettings):
         default="https://api.openai.com/v1",
         validation_alias=AliasChoices("LLM_BASE_URL", "llm_base_url"),
     )
+    llm_provider: str = Field(
+        default="openai_compat", validation_alias=AliasChoices("LLM_PROVIDER", "llm_provider")
+    )
     llm_model: str = Field(default="", validation_alias=AliasChoices("LLM_MODEL", "llm_model"))
     github_token: SecretStr | None = Field(
         default=None, validation_alias=AliasChoices("GITHUB_TOKEN", "github_token"), repr=False

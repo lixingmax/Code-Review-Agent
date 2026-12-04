@@ -14,19 +14,29 @@ from pydantic import BaseModel, ConfigDict
 from typer.testing import CliRunner
 
 from review_agent import cli
+from review_agent import pipeline as pipeline_module
 from review_agent.agents.loop import parse_tool_arguments, run_agent_loop
 from review_agent.config import Settings
-from review_agent.llm.client import (
+from review_agent.llm import (
+    LLMGateway,
     LLMRequestError,
     LLMResponse,
-    OpenAIClient,
     ToolCall,
     estimate_tokens,
 )
+from review_agent.llm.adapters.openai_compat import OpenAICompatAdapter
 from review_agent.models import CandidateComment, ReviewReport
 from review_agent.pipeline import review_local
 from review_agent.tools.builtin import CommentCollector
 from review_agent.tools.registry import ToolRegistry
+
+
+async def _no_sleep(delay: float) -> None:
+    return None
+
+
+def _gateway(settings: Settings, *, sdk: Any = None, sleep: Any = _no_sleep) -> LLMGateway:
+    return LLMGateway(settings, provider=OpenAICompatAdapter(settings, sdk=sdk), sleep=sleep)
 
 
 @pytest.fixture(autouse=True)
@@ -306,7 +316,7 @@ async def test_client_retries_transient_errors_and_counts_usage(error: Exception
     async def sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    client = OpenAIClient(Settings(llm_model="offline"), sdk=sdk, sleep=sleep)
+    client = _gateway(Settings(llm_model="offline"), sdk=sdk, sleep=sleep)
     response = await client.complete(_MESSAGES, [], max_output_tokens=100)
     assert len(requests) == 3 and sleeps == [1, 2] and response.attempts == 3
     assert client.usage.llm_calls == 3 and response.estimated_usage
@@ -317,7 +327,7 @@ async def test_client_retries_transient_errors_and_counts_usage(error: Exception
 
 async def test_client_does_not_retry_auth_errors_or_reveal_error_body() -> None:
     sdk, requests = _sdk(_status(401))
-    client = OpenAIClient(Settings(llm_model="offline"), sdk=sdk)
+    client = _gateway(Settings(llm_model="offline"), sdk=sdk)
     with pytest.raises(LLMRequestError) as error:
         await client.complete(_MESSAGES, [], max_output_tokens=10)
     assert len(requests) == 1 and "fake secret" not in str(error.value)
@@ -329,12 +339,12 @@ async def test_client_retry_exhaustion_and_missing_usage() -> None:
     async def sleep(delay: float) -> None:
         return None
 
-    client = OpenAIClient(Settings(llm_model="offline"), sdk=sdk, sleep=sleep)
+    client = _gateway(Settings(llm_model="offline"), sdk=sdk, sleep=sleep)
     with pytest.raises(LLMRequestError) as error:
         await client.complete(_MESSAGES, [], max_output_tokens=10)
     assert len(requests) == 3 and error.value.attempts == 3
     sdk, _ = _sdk(_raw_response(usage=False))
-    response = await OpenAIClient(Settings(llm_model="offline"), sdk=sdk).complete(
+    response = await _gateway(Settings(llm_model="offline"), sdk=sdk).complete(
         _MESSAGES, [], max_output_tokens=100
     )
     assert response.input_tokens > 0 and response.output_tokens > 0
@@ -404,7 +414,7 @@ async def test_retry_checks_remaining_budget_and_charges_uncertain_attempts() ->
     async def sleep(delay: float) -> None:
         return None
 
-    client = OpenAIClient(
+    client = _gateway(
         Settings(llm_model="offline", max_tokens_budget=allowance), sdk=sdk, sleep=sleep
     )
     with pytest.raises(LLMRequestError) as error:
@@ -436,8 +446,8 @@ async def test_sdk_retries_are_disabled_and_owned_client_is_closed(
         observed.update(kwargs)
         return sdk
 
-    monkeypatch.setattr("review_agent.llm.client.AsyncOpenAI", factory)
-    client = OpenAIClient(Settings(llm_model="offline", llm_api_key="fake-test-key"))
+    monkeypatch.setattr("review_agent.llm.adapters.openai_compat.AsyncOpenAI", factory)
+    client = _gateway(Settings(llm_model="offline", llm_api_key="fake-test-key"))
     await client.complete(_MESSAGES, [], max_output_tokens=100)
     await client.aclose()
     assert observed["max_retries"] == 0 and observed["timeout"] == 60 and observed["closed"]
@@ -529,6 +539,32 @@ async def test_empty_pipeline_does_not_require_credentials(repo: tuple[Path, str
     assert not report.comments and not llm.requests
 
 
+@pytest.mark.parametrize("fail", [False, True])
+async def test_pipeline_closes_created_gateway_on_success_and_failure(
+    repo: tuple[Path, str], monkeypatch: pytest.MonkeyPatch, fail: bool
+) -> None:
+    closed: list[bool] = []
+
+    class OwnedClient(FakeLLM):
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    client = OwnedClient(_response(_call("task_done", summary="done")))
+    monkeypatch.setattr(pipeline_module, "create_llm_gateway", lambda settings: client)
+    if fail:
+
+        async def broken_review(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("offline reviewer failure")
+
+        monkeypatch.setattr(pipeline_module, "review_file_group", broken_review)
+        with pytest.raises(RuntimeError, match="offline reviewer failure"):
+            await review_local(repo[0], repo[1], settings=Settings())
+    else:
+        report = await review_local(repo[0], repo[1], settings=Settings())
+        assert not report.stats.errors
+    assert closed == [True]
+
+
 async def test_recovered_retry_is_a_successful_review_with_an_estimate_warning(
     repo: tuple[Path, str],
     caplog: pytest.LogCaptureFixture,
@@ -539,7 +575,7 @@ async def test_recovered_retry_is_a_successful_review_with_an_estimate_warning(
         return None
 
     settings = Settings(llm_model="offline")
-    client = OpenAIClient(settings, sdk=sdk, sleep=sleep)
+    client = _gateway(settings, sdk=sdk, sleep=sleep)
     report = await review_local(repo[0], repo[1], settings=settings, llm=client)
     assert not report.stats.errors and report.stats.llm_calls == 2
     assert report.stats.total_tokens == client.usage.input_tokens + client.usage.output_tokens
