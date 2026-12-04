@@ -5,7 +5,7 @@ from collections.abc import Mapping
 
 from review_agent.agents.loop import run_agent_loop
 from review_agent.config import Settings
-from review_agent.llm.client import LLMClient
+from review_agent.llm import LLMClient
 from review_agent.models import CandidateComment, FileDiff, RunStats
 from review_agent.tools.builtin import CommentCollector, register_builtin_tools
 from review_agent.tools.git_ops import GitRepo

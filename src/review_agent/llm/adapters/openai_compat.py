@@ -1,0 +1,71 @@
+"""Translate the internal contract to one OpenAI-compatible SDK request."""
+
+from typing import Any
+
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+
+from review_agent.config import Settings
+from review_agent.llm.types import LLMRequest, LLMResponse, ProviderError, ToolCall
+
+
+class OpenAICompatAdapter:
+    def __init__(self, settings: Settings, *, sdk: Any | None = None) -> None:
+        if sdk is None and settings.llm_api_key is None:
+            raise ValueError("Set LLM_API_KEY in .env before reviewing with a real model.")
+        self._owned = sdk is None
+        self._closed = False
+        self._sdk = (
+            sdk
+            if sdk is not None
+            else AsyncOpenAI(
+                api_key=settings.llm_api_key.get_secret_value(),
+                base_url=str(settings.llm_base_url),
+                max_retries=0,
+                timeout=60,
+            )
+        )
+
+    async def invoke(self, request: LLMRequest) -> LLMResponse:
+        if self._closed:
+            raise ProviderError("Model adapter is closed.", transient=False)
+        try:
+            raw = await self._sdk.chat.completions.create(
+                model=request.model,
+                messages=request.messages,
+                tools=request.tools,
+                max_tokens=request.max_output_tokens,
+            )
+        except (APIConnectionError, APIStatusError, TimeoutError) as exc:
+            transient = isinstance(exc, (APIConnectionError, TimeoutError)) or (
+                isinstance(exc, APIStatusError)
+                and (exc.status_code == 429 or 500 <= exc.status_code < 600)
+            )
+            raise ProviderError(
+                f"Model request failed ({type(exc).__name__}).", transient=transient
+            ) from None
+        except Exception:  # noqa: BLE001 -- never expose SDK bodies or credentials.
+            raise ProviderError("Model request failed.", transient=False) from None
+        try:
+            if not raw.choices:
+                raise ProviderError("Model returned no choices.", transient=False)
+            message = raw.choices[0].message
+            usage = getattr(raw, "usage", None)
+            return LLMResponse(
+                content=message.content or "",
+                tool_calls=[
+                    ToolCall(call.function.name, call.function.arguments, call.id)
+                    for call in (message.tool_calls or [])
+                ],
+                input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
+                output_tokens=getattr(usage, "completion_tokens", 0) or 0,
+            )
+        except ProviderError:
+            raise
+        except (AttributeError, TypeError, ValueError):
+            raise ProviderError("Model returned an invalid response.", transient=False) from None
+
+    async def aclose(self) -> None:
+        if not self._closed:
+            if self._owned:
+                await self._sdk.close()
+            self._closed = True
