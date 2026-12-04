@@ -30,6 +30,7 @@ def local(
     json_out: Annotated[Path | None, typer.Option("--json-out")] = None,
     max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=1)] = None,
     max_rounds: Annotated[int | None, typer.Option("--max-rounds", min=1)] = None,
+    no_critic: Annotated[bool, typer.Option("--no-critic")] = False,
 ) -> None:
     """Review tracked workspace changes, or compare base...head commits."""
     try:
@@ -38,6 +39,8 @@ def local(
             settings.max_tokens_budget = max_tokens_budget
         if max_rounds is not None:
             settings.max_rounds = max_rounds
+        if no_critic:
+            settings.enable_critic = False
         report = asyncio.run(review_local(repo, base, head, settings=settings))
         table = Table("Severity", "File / new lines", "Finding")
         for comment in report.comments:
@@ -50,11 +53,18 @@ def local(
         console.print(table)
         console.print(
             f"Findings: {len(report.comments)} | Skipped: {len(report.skipped_files)} | "
+            f"Critic filtered: {report.stats.critic_filtered} | "
             f"Tokens: {report.stats.total_tokens} | Model calls: {report.stats.llm_calls} | "
             f"Seconds: {report.stats.duration_seconds:.2f}"
         )
         for skipped in report.skipped_files:
             console.print(Text(f"Skipped {skipped.path}: {skipped.reason}"))
+        for dropped in report.dropped_comments:
+            console.print(
+                Text(
+                    f"Critic dropped {dropped.comment.path}: {dropped.reason} — {dropped.reasoning}"
+                )
+            )
         for error in report.stats.errors:
             console.print(Text(error, style="yellow"))
         if json_out is not None:
