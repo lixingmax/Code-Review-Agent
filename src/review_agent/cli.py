@@ -10,7 +10,13 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from review_agent.config import load_config
+from review_agent.config import Settings, load_config
+from review_agent.github import (
+    GitHubClient,
+    PublishResult,
+    file_diffs_from_pull_files,
+    publish_report,
+)
 from review_agent.pipeline import review_local
 
 app = typer.Typer(no_args_is_help=True)
@@ -20,6 +26,28 @@ console = Console()
 @app.callback()
 def main() -> None:
     """Read-only code review with deterministic finding locations."""
+
+
+async def _review_pull_request(
+    repository: str,
+    number: int,
+    workspace: Path,
+    settings: Settings,
+    dry_run: bool,
+) -> PublishResult:
+    if settings.github_token is None:
+        raise RuntimeError("GITHUB_TOKEN is required for the github command")
+    async with GitHubClient(settings.github_token, repository=repository) as client:
+        pull = await client.get_pull(number)
+        files = await client.list_pull_files(number)
+        report = await review_local(workspace, pull.base_sha, pull.head_sha, settings=settings)
+        return await publish_report(
+            report,
+            client=client,
+            pr=pull,
+            file_diffs=file_diffs_from_pull_files(files),
+            dry_run=dry_run,
+        )
 
 
 @app.command()
@@ -77,6 +105,47 @@ def local(
         raise typer.Exit(2) from None
     if report.stats.errors:
         raise typer.Exit(1)
+
+
+@app.command()
+def github(
+    repo: Annotated[str, typer.Option("--repo", help="GitHub repository as owner/name")],
+    pr: Annotated[int, typer.Option("--pr", min=1)],
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    workspace: Annotated[Path, typer.Option("--workspace", exists=True, file_okay=False)] = Path(
+        "."
+    ),
+    max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=1)] = None,
+    max_rounds: Annotated[int | None, typer.Option("--max-rounds", min=1)] = None,
+) -> None:
+    """Review a GitHub pull request and publish inline comments."""
+    try:
+        settings = load_config()
+        if max_tokens_budget is not None:
+            settings.max_tokens_budget = max_tokens_budget
+        if max_rounds is not None:
+            settings.max_rounds = max_rounds
+        result = asyncio.run(_review_pull_request(repo, pr, workspace, settings, dry_run))
+        console.print(
+            Text(
+                f"Inline: {result.inline_posted}/{result.inline_candidates} | "
+                f"Demoted: {result.demoted} | Duplicates skipped: "
+                f"{result.skipped_duplicates} | Summary: {result.summary_action}"
+            )
+        )
+        if dry_run:
+            for preview in result.inline_previews:
+                console.print(
+                    Text(
+                        f"--- {preview.path}:{preview.start_line}-{preview.end_line}",
+                        style="cyan",
+                    )
+                )
+                console.print(Text(preview.body))
+        console.print(Text(result.summary_body))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(2) from None
 
 
 if __name__ == "__main__":

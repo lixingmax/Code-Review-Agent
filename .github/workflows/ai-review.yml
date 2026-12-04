@@ -1,0 +1,53 @@
+name: ai-review
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Checkout the trusted base commit, never execute code from the PR branch.
+      - name: Checkout base commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+
+      # Fetch PR objects only (base repo refs/pull/N/head also works for fork PRs).
+      - name: Fetch pull request commits
+        run: >
+          git fetch --no-tags origin
+          +refs/pull/${{ github.event.pull_request.number }}/head:refs/remotes/origin/pr-head
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install review-agent from trusted base commit
+        run: pip install -e .
+
+      - name: Review pull request
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://api.openai.com/v1' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || 'gpt-4o-mini' }}
+        run: >
+          review-agent github
+          --repo "${{ github.repository }}"
+          --pr "${{ github.event.pull_request.number }}"
