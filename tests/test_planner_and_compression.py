@@ -41,6 +41,18 @@ def response(content: str) -> LLMResponse:
     return LLMResponse(content=content, input_tokens=30, output_tokens=10)
 
 
+def _token_text(tokens: int) -> str:
+    text = "value = item + 123;\n" * tokens
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if estimate_tokens(text[:middle]) <= tokens:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low]
+
+
 def files(count: int = 4) -> list[Any]:
     return parse_diff(
         "".join(
@@ -95,7 +107,7 @@ async def test_planner_budget_and_size_guards() -> None:
     groups = await plan_groups(llm, changed, Settings(), stats=RunStats())
     assert [len(group) for group in groups] == [10, 10, 3]
     for file in changed:
-        file.raw_patch = "x" * 3000
+        file.raw_patch = _token_text(4000)
     groups = await plan_groups(
         FakeLLM(response(json.dumps([list(range(23))]))),
         changed,
@@ -115,7 +127,11 @@ def history() -> list[dict[str, Any]]:
         result.extend(
             [
                 LLMResponse(content=f"round {i}", tool_calls=[call]).to_message(),
-                {"role": "tool", "tool_call_id": call.id, "content": f"evidence {i}:" + "x" * 1500},
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": f"evidence {i}:" + _token_text(1800),
+                },
             ]
         )
     return result
@@ -339,7 +355,7 @@ async def test_loop_really_compresses_and_still_reaches_task_done() -> None:
             return LLMResponse(tool_calls=[ToolCall(name, "{}")], input_tokens=30, output_tokens=10)
 
     registry = ToolRegistry()
-    registry.register("file_read", "read", NoArgs, lambda params: "x" * 1800, builtin=True)
+    registry.register("file_read", "read", NoArgs, lambda params: _token_text(1800), builtin=True)
     registry.register("submit_comment", "submit", NoArgs, lambda params: "submitted", builtin=True)
     registry.register("task_done", "done", NoArgs, lambda params: "done", builtin=True)
     llm = ExploringLLM()

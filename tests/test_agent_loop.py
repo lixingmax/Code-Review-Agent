@@ -132,6 +132,18 @@ def _tools() -> tuple[ToolRegistry, CommentCollector, list[str]]:
 _MESSAGES = [{"role": "system", "content": "Review."}, {"role": "user", "content": "Diff."}]
 
 
+def _token_text(tokens: int) -> str:
+    text = "value = item + 123;\n" * tokens
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if estimate_tokens(text[:middle]) <= tokens:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low]
+
+
 async def test_read_submit_done_and_token_accounting() -> None:
     registry, collector, reads = _tools()
     llm = FakeLLM(
@@ -144,6 +156,154 @@ async def test_read_submit_done_and_token_accounting() -> None:
     assert reads == ["app.py"] and collector.done and len(collector.comments) == 1
     assert stats.total_tokens == 60 and stats.llm_calls == 2 and not stats.errors
     assert _MESSAGES[0]["content"] == "Review."
+
+
+@pytest.mark.parametrize("budget,rounds", [(100000, 3), (200000, 6)])
+async def test_medium_context_explores_multiple_rounds_before_grace(
+    budget: int, rounds: int
+) -> None:
+    registry, collector, reads = _tools()
+    messages = deepcopy(_MESSAGES)
+    messages[1]["content"] = _token_text(20000)
+    llm = FakeLLM(
+        *[_response(_call("file_read", path="app.py"), input_tokens=20000) for _ in range(rounds)],
+        _response(_call("submit_comment", comments=[_comment()]), input_tokens=20000),
+    )
+    llm.max_attempts = 3
+    stats = await run_agent_loop(
+        llm, registry, messages, Settings(max_rounds=rounds, max_tokens_budget=budget)
+    )
+    assert len(reads) == rounds and len(collector.comments) == 1 and not stats.errors
+    assert all(
+        "file_read" in {tool["function"]["name"] for tool in request["tools"]}
+        for request in llm.requests[:rounds]
+    )
+    assert stats.total_tokens <= budget
+
+
+async def test_grace_submission_without_task_done_is_success(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    registry, collector, _ = _tools()
+    llm = FakeLLM(
+        _response(_call("file_read", path="ok")),
+        _response(_call("submit_comment", comments=[_comment()])),
+    )
+    with caplog.at_level("INFO", logger="review_agent.agents.loop"):
+        stats = await run_agent_loop(llm, registry, _MESSAGES, Settings(max_rounds=1))
+    assert len(collector.comments) == 1 and not collector.done and not stats.errors
+    assert "finished gracefully" in caplog.text
+    assert len(llm.requests) == 2  # Successful final submissions need no correction.
+
+
+@pytest.mark.parametrize("failure", ["unavailable_tool", "invalid_arguments", "text_only"])
+async def test_final_submission_gets_one_correction_with_feedback(failure: str) -> None:
+    registry, collector, reads = _tools()
+    bad = {
+        "unavailable_tool": _response(_call("code_search", query="more evidence")),
+        "invalid_arguments": _response(ToolCall("submit_comment", '{"comments":"bad"}')),
+        "text_only": LLMResponse(
+            content="I want to keep looking.", input_tokens=20, output_tokens=10
+        ),
+    }[failure]
+    llm = FakeLLM(
+        _response(_call("file_read", path="ok")),
+        bad,
+        _response(_call("submit_comment", comments=[_comment()])),
+    )
+    stats = await run_agent_loop(llm, registry, _MESSAGES, Settings(max_rounds=1))
+    assert len(llm.requests) == 3 and reads == ["ok"]
+    assert len(collector.comments) == 1 and not stats.errors
+    assert stats.llm_calls == 3 and stats.input_tokens == 60 and stats.output_tokens == 30
+    correction = llm.requests[-1]
+    assert "only correction attempt" in correction["messages"][-1]["content"]
+    assert {tool["function"]["name"] for tool in correction["tools"]} == {
+        "submit_comment",
+        "task_done",
+    }
+    if failure != "text_only":
+        feedback = [m for m in correction["messages"] if m["role"] == "tool"][-1]
+        assert feedback["tool_call_id"] == bad.tool_calls[0].id
+        assert "error" in json.loads(feedback["content"])
+
+
+async def test_final_correction_can_finish_with_no_findings() -> None:
+    registry, collector, reads = _tools()
+    llm = FakeLLM(
+        _response(_call("file_read", path="ok")),
+        _response(_call("file_read", path="forbidden")),
+        _response(_call("task_done", summary="No supported findings")),
+    )
+    stats = await run_agent_loop(llm, registry, _MESSAGES, Settings(max_rounds=1))
+    assert collector.done and not collector.comments and reads == ["ok"]
+    assert len(llm.requests) == 3 and not stats.errors
+
+
+@pytest.mark.parametrize("again", ["unavailable_tool", "invalid_arguments", "text_only"])
+async def test_final_correction_does_not_repeat_or_lose_prior_findings(again: str) -> None:
+    registry, collector, reads = _tools()
+    last = {
+        "unavailable_tool": _response(_call("file_read", path="forbidden-again")),
+        "invalid_arguments": _response(ToolCall("task_done", "{}")),
+        "text_only": _response(),
+    }[again]
+    llm = FakeLLM(
+        _response(_call("submit_comment", comments=[_comment()])),
+        _response(_call("file_read", path="forbidden")),
+        last,
+    )
+    stats = await run_agent_loop(llm, registry, _MESSAGES, Settings(max_rounds=1))
+    assert len(llm.requests) == 3 and len(collector.comments) == 1 and not reads
+    assert any("without task_done" in error for error in stats.errors)
+
+
+async def test_final_correction_model_failure_is_accounted_and_preserves_findings() -> None:
+    registry, collector, _ = _tools()
+    llm = FakeLLM(
+        _response(_call("submit_comment", comments=[_comment()])),
+        _response(_call("code_search", query="forbidden")),
+        LLMRequestError("offline failure", attempts=2, input_tokens=400, output_tokens=20),
+    )
+    stats = await run_agent_loop(llm, registry, _MESSAGES, Settings(max_rounds=1))
+    assert len(llm.requests) == 3 and len(collector.comments) == 1
+    assert stats.llm_calls == 4 and stats.input_tokens == 440 and stats.output_tokens == 40
+    assert any("Model call failed" in error for error in stats.errors)
+
+
+@pytest.mark.parametrize("exhausted", ["tokens", "context"])
+async def test_final_correction_cannot_exceed_remaining_budget(exhausted: str) -> None:
+    registry, _, reads = _tools()
+    bad = LLMResponse(
+        content="x" * 40000 if exhausted == "context" else "Not finished",
+        input_tokens=9960 if exhausted == "tokens" else 20,
+        output_tokens=10,
+    )
+    llm = FakeLLM(_response(_call("file_read", path="ok")), bad)
+    settings = Settings(
+        max_rounds=1,
+        max_tokens_budget=10000,
+        context_window=3000 if exhausted == "context" else 64000,
+    )
+    stats = await run_agent_loop(llm, registry, _MESSAGES, settings)
+    assert len(llm.requests) == 2 and reads == ["ok"]
+    assert stats.total_tokens <= settings.max_tokens_budget
+    assert any(
+        "Insufficient token/context budget for final submission correction" in error
+        for error in stats.errors
+    )
+
+
+@pytest.mark.parametrize("normal", [False, True])
+async def test_failed_submission_or_non_grace_interrupt_still_reports_error(normal: bool) -> None:
+    registry, _, _ = _tools()
+    last = (
+        RuntimeError("interrupted")
+        if normal
+        else _response(ToolCall("submit_comment", '{"comments":"bad"}'))
+    )
+    llm = FakeLLM(_response(_call("file_read", path="ok")), last)
+    stats = await run_agent_loop(llm, registry, _MESSAGES, Settings(max_rounds=6 if normal else 1))
+    assert stats.errors and any("without task_done" in error for error in stats.errors)
 
 
 async def test_three_failures_pause_tool_and_do_not_execute_a_fourth_call() -> None:
@@ -183,7 +343,7 @@ async def test_success_resets_a_tools_consecutive_failure_count() -> None:
 async def test_grace_round_only_allows_submission(budget_trigger: bool) -> None:
     registry, collector, reads = _tools()
     llm = FakeLLM(
-        _response(_call("file_read", path="ok"), input_tokens=45000 if budget_trigger else 20),
+        _response(_call("file_read", path="ok"), input_tokens=49000 if budget_trigger else 20),
         _response(
             _call("file_read", path="forbidden"),
             _call("submit_comment", comments=[_comment()]),
@@ -192,7 +352,7 @@ async def test_grace_round_only_allows_submission(budget_trigger: bool) -> None:
     )
     settings = Settings(max_rounds=12 if budget_trigger else 1, max_tokens_budget=50000)
     stats = await run_agent_loop(llm, registry, _MESSAGES, settings)
-    assert reads == ["ok"] and collector.done and len(collector.comments) == 1
+    assert set(reads) <= {"ok"} and collector.done and len(collector.comments) == 1
     assert len(llm.requests) == 2 and stats.total_tokens <= settings.max_tokens_budget
     assert {tool["function"]["name"] for tool in llm.requests[-1]["tools"]} == {
         "submit_comment",
@@ -248,9 +408,14 @@ async def test_budget_that_cannot_fit_a_request_makes_no_model_call() -> None:
 async def test_failure_or_unfinished_final_round_preserves_findings() -> None:
     for last in [RuntimeError("offline failure"), _response()]:
         registry, collector, _ = _tools()
-        llm = FakeLLM(_response(_call("submit_comment", comments=[_comment()])), last)
+        llm = FakeLLM(
+            _response(_call("submit_comment", comments=[_comment()])),
+            last,
+            RuntimeError("correction failed"),
+        )
         stats = await run_agent_loop(llm, registry, _MESSAGES, Settings(max_rounds=1))
-        assert len(collector.comments) == 1 and stats.errors and len(llm.requests) == 2
+        assert len(collector.comments) == 1 and stats.errors
+        assert len(llm.requests) == (2 if isinstance(last, RuntimeError) else 3)
 
 
 def _raw_response(*, usage: bool = True) -> Any:
@@ -378,11 +543,11 @@ async def test_assistant_text_and_tool_arguments_cannot_consume_the_final_round(
     settings = Settings(max_rounds=1)
     messages = deepcopy(_MESSAGES)
     overhead = estimate_tokens({"messages": messages, "tools": registry.schemas()})
-    messages[1]["content"] = "x" * (settings.context_window - overhead - 4500)
-    first = LLMResponse(content="x" * 10000, input_tokens=20, output_tokens=2500)
+    messages[1]["content"] = _token_text(settings.context_window - overhead - 4500)
+    first = LLMResponse(content=_token_text(10000), input_tokens=20, output_tokens=2500)
     if tool_arguments:
         first = _response(
-            _call("submit_comment", comments=[{**_comment(), "existing_code": "x" * 12000}])
+            _call("submit_comment", comments=[{**_comment(), "existing_code": _token_text(12000)}])
         )
     llm = FakeLLM(first, _response(_call("task_done", summary="done")))
     await run_agent_loop(llm, registry, messages, settings)

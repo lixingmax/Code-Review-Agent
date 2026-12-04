@@ -1,4 +1,4 @@
-"""Basic tool-use loop with failure breakers, budgets and one submission-only round."""
+"""Bounded tool-use loop with failure breakers and one final-submission correction."""
 
 import json
 import logging
@@ -20,6 +20,15 @@ _FINAL = {
     "content": (
         "Final submission round: no more exploration. Submit already-supported findings with "
         "submit_comment, then call task_done. Do not invent findings to fill a quota."
+    ),
+}
+_FINAL_CORRECTION = {
+    "role": "user",
+    "content": (
+        "Final submission correction: your previous response did not successfully finish. "
+        "Exploration tools are unavailable; do not request searches or file reads again. "
+        "This is your only correction attempt. Call submit_comment with already-supported "
+        "findings, or call task_done if there are no supported findings. Do not invent issues."
     ),
 }
 
@@ -220,25 +229,31 @@ async def run_agent_loop(
     blocked: set[str] = set()
     rounds = 0
     done = False
-    attempts = max(1, int(getattr(llm, "max_attempts", 1)))
+    final_correction = False
     while not done:
-        if context_hook is not None:
+        if context_hook is not None and not final_correction:
             history = await context_hook(history)
         available = [s for s in registry.schemas() if s["function"]["name"] not in blocked]
-        history = await compress_history(llm, history, available, settings, stats, frozen=frozen)
+        if not final_correction:
+            history = await compress_history(
+                llm, history, available, settings, stats, frozen=frozen
+            )
         final_tools = registry.schemas(["submit_comment", "task_done"])
         remaining = settings.max_tokens_budget - stats.total_tokens
         normal_input = estimate_tokens({"messages": history, "tools": available})
-        final_history = [*history, _FINAL]
+        final_history = [*history, _FINAL_CORRECTION if final_correction else _FINAL]
         final_input = estimate_tokens({"messages": final_history, "tools": final_tools})
-        reserve = attempts * (final_input + 2048)
+        # Reserve one final submission, not all possible retries of two future requests.
+        # The gateway checks and charges every actual retry against its hard budget.
+        reserve = final_input + 2048
         normal_allowance = min(
             4096,
-            (remaining - reserve) // attempts - normal_input,
+            remaining - reserve - normal_input,
             settings.context_window - normal_input,
         )
         grace = (
-            rounds >= settings.max_rounds
+            final_correction
+            or rounds >= settings.max_rounds
             or normal_allowance < 256
             or (normal_input + max(256, normal_allowance) > settings.context_window)
         )
@@ -248,14 +263,17 @@ async def run_agent_loop(
         output_limit = (
             min(
                 4096,
-                remaining // attempts - input_estimate,
+                remaining - input_estimate,
                 settings.context_window - input_estimate,
             )
             if grace
             else normal_allowance
         )
         if output_limit < 1:
-            stats.errors.append("Insufficient token/context budget for a final submission round.")
+            phase = (
+                "final submission correction" if final_correction else "a final submission round"
+            )
+            stats.errors.append(f"Insufficient token/context budget for {phase}.")
             break
         allowed = {tool["function"]["name"] for tool in tools}
         try:
@@ -277,7 +295,7 @@ async def run_agent_loop(
         ceiling = (
             min(
                 settings.context_window,
-                (settings.max_tokens_budget - stats.total_tokens) // attempts,
+                settings.max_tokens_budget - stats.total_tokens,
             )
             - 2048
         )
@@ -285,6 +303,7 @@ async def run_agent_loop(
             history.append(response.to_message())
         else:
             _admit_assistant(history, response, final_tools, ceiling, stats)
+        submitted = False
         for index, call in enumerate(response.tool_calls):
             if done or call.name not in allowed or call.name in blocked:
                 result = json.dumps(
@@ -314,6 +333,7 @@ async def run_agent_loop(
                 else:
                     failures[call.name] = 0
                     done = call.name == "task_done"
+                    submitted = submitted or call.name == "submit_comment"
             message = {"role": "tool", "tool_call_id": call.id, "content": result}
             history.append(
                 message
@@ -327,6 +347,15 @@ async def run_agent_loop(
                 )
             )
         if grace:
+            if submitted and not done:
+                done = True
+                logger.info(
+                    "Grace round submitted comments successfully; review finished gracefully."
+                )
+            if not done and not final_correction:
+                final_correction = True
+                logger.info("Final submission incomplete; allowing one submission-only correction.")
+                continue
             break
         if not response.tool_calls:
             history.append(
@@ -336,5 +365,6 @@ async def run_agent_loop(
                 }
             )
     if not done:
+        logger.warning("Review ended without a successful completion; findings were preserved.")
         stats.errors.append("Review ended without task_done; collected findings were preserved.")
     return stats

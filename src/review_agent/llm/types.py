@@ -1,16 +1,54 @@
 """Provider-independent request, response and accounting contracts."""
 
+import hashlib
 import json
+import os
+import tempfile
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 Messages = list[dict[str, Any]]
 
 
+@lru_cache(maxsize=1)
+def _encoding() -> Any:
+    """Use an already-loaded or verified cached tokenizer; never download on a cold cache."""
+    try:
+        import tiktoken
+        from tiktoken import registry
+
+        if "cl100k_base" not in registry.ENCODINGS:
+            directory = os.environ.get(
+                "TIKTOKEN_CACHE_DIR",
+                os.environ.get(
+                    "DATA_GYM_CACHE_DIR", str(Path(tempfile.gettempdir()) / "data-gym-cache")
+                ),
+            )
+            if not directory:
+                return None
+            url = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+            cached = Path(directory) / hashlib.sha1(url.encode("utf-8")).hexdigest()
+            expected = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
+            if hashlib.sha256(cached.read_bytes()).hexdigest() != expected:
+                return None
+        return tiktoken.get_encoding("cl100k_base")
+    except Exception:  # noqa: BLE001 -- offline/missing/corrupt tokenizer must not stop review.
+        return None
+
+
 def estimate_tokens(value: Any) -> int:
-    """Conservative UTF-8 byte estimate including chat/tool framing overhead."""
-    return len(json.dumps(value, ensure_ascii=False).encode("utf-8", errors="replace")) + 512
+    """Count serialized tokens with framing slack, or use an offline byte/3 fallback."""
+    text = json.dumps(value, ensure_ascii=False)
+    encoding = _encoding()
+    if encoding is not None:
+        try:
+            return len(encoding.encode(text, disallowed_special=())) + 128
+        except Exception:  # noqa: BLE001 -- retain the same offline fallback on encode failure.
+            return len(text.encode("utf-8", errors="replace")) // 3 + 128
+    return len(text.encode("utf-8", errors="replace")) // 3 + 128
 
 
 @dataclass(frozen=True)

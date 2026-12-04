@@ -1,5 +1,7 @@
 """Deterministic quote-to-line matching and non-executing Python syntax checks."""
 
+import ast
+import builtins
 import re
 from pathlib import PurePosixPath
 from textwrap import dedent
@@ -77,7 +79,7 @@ def validate_python_suggestion(
     end_line: int,
     suggestion_code: str,
 ) -> bool:
-    """Replace an inclusive 1-based range in memory, align indent, and compile only.
+    """Replace a range in memory, check syntax and reject newly introduced unbound names.
 
     The caller decides whether the target path is Python. False means the suggestion
     must remain plain text. Passing syntax checks is not evidence of correct behavior.
@@ -89,9 +91,51 @@ def validate_python_suggestion(
     proposed = "\n".join(lines[: start_line - 1] + aligned + lines[end_line:])
     try:
         compile(proposed, "<suggestion>", "exec", dont_inherit=True)
+        tree = ast.parse(proposed)
+        bound = set(vars(builtins))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                bound.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(node.name)
+            elif isinstance(node, ast.arg):
+                bound.add(node.arg)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                bound.update(
+                    alias.asname
+                    or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
+                    for alias in node.names
+                )
+            elif (
+                isinstance(node, ast.ExceptHandler)
+                and node.name
+                or isinstance(node, (ast.MatchAs, ast.MatchStar))
+                and node.name
+            ):
+                bound.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                bound.add(node.rest)
+        try:
+            original = ast.parse("\n".join(lines))
+            previous = {
+                node.id
+                for node in ast.walk(original)
+                if isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and start_line <= node.lineno <= end_line
+            }
+        except SyntaxError:
+            previous = set()
+        introduced = {
+            node.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and start_line <= node.lineno < start_line + len(aligned)
+        }
+        return introduced <= bound | previous
     except (SyntaxError, ValueError, OverflowError, RecursionError):
         return False
-    return True
 
 
 def _resolved(

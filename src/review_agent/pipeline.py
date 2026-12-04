@@ -7,6 +7,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from review_agent.agents.critic import review_comments
+from review_agent.agents.dedup import deduplicate
 from review_agent.agents.loop import review_context
 from review_agent.agents.planner import plan_groups
 from review_agent.agents.reviewer import review_file_group
@@ -139,7 +141,9 @@ async def review_local(
         rules = await asyncio.to_thread(_read_rules, repo)
         groups = await plan_groups(client, files, settings, stats=report.stats)
         remaining = max(0, settings.max_tokens_budget - report.stats.total_tokens)
-        allowance = remaining // max(1, len(groups))
+        # Keep a shared reserve for independent verification after all groups finish.
+        review_budget = remaining * 4 // 5 if settings.enable_critic else remaining
+        allowance = review_budget // max(1, len(groups))
         semaphore = asyncio.Semaphore(settings.max_concurrency)
         diff_map = {file.path: file for file in all_diffs}
 
@@ -201,6 +205,15 @@ async def review_local(
             report.stats.errors.extend(stats.errors)
             report.stats.group_rounds[f"group-{index}"] = stats.group_rounds.get("group-1", 0)
         report.comments = [resolve_comment(candidate, files) for candidate in candidates]
+        if settings.enable_critic:
+            report.comments, report.dropped_comments = await review_comments(
+                client,
+                report.comments,
+                files,
+                settings,
+                stats=report.stats,
+            )
+        report.comments = deduplicate(report.comments)
     finally:
         if gateway is not None:
             await gateway.aclose()
