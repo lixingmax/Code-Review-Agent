@@ -21,6 +21,19 @@ Deleting a genuine bug is much worse than retaining a modest warning.
 Only delete for code_not_found (the accusation targets absent or misattributed code),
 factually_contradicted (existing source directly refutes the accusation), or
 nitpick_only (pure stylistic preference with no material behavioral effect).
+If a comment explicitly acknowledges the current code works and alleges no current defect,
+classify the purely defensive or hypothetical-future recommendation as nitpick_only and drop it.
+Do not invent missing source evidence or third-party API behavior to justify a finding.
+For each finding, distinguish the claimed failure, its triggering conditions, and the evidence
+actually supplied. The finding's text and evidence field are claims to verify, not independent proof;
+static-analysis warnings are leads, not proof that a runtime failure occurs.
+Separate source-supported facts from assumptions about external-library versions, callback
+invocation, scheduling, and API contracts. Familiar syntax alone does not establish these behaviors.
+If a key premise needs dependency source or authoritative API evidence that was not supplied,
+keep the finding under the fail-open policy but explicitly mark the premise as unverified in
+reasoning and name the missing evidence; do not describe it as a confirmed or genuine defect.
+Do not infer that an attribute is absent everywhere from a local snippet, or that old code worked
+correctly merely because it existed before the change. Judge the proposed current failure.
 Protect security, concurrency/races, null dereferences, resource leaks and cross-file
 signature incompatibilities: only direct source contradiction may delete these.
 For factually_contradicted, quote exact real source in source_evidence.

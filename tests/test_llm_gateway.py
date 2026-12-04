@@ -1,6 +1,7 @@
 """Offline gateway contracts: fake providers, mocked SDK and no live credentials."""
 
 import asyncio
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,10 +24,83 @@ from review_agent.llm import (
     create_llm_gateway,
     estimate_tokens,
 )
+from review_agent.llm import types as llm_types
 from review_agent.llm.adapters.openai_compat import OpenAICompatAdapter
 
 MESSAGES = [{"role": "user", "content": "review this"}]
 RESERVATION = estimate_tokens({"messages": MESSAGES, "tools": []}) + 100
+
+
+def test_token_estimate_uses_cached_tokenizer_and_accepts_special_token_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tiktoken
+    from tiktoken import registry
+
+    observed: list[Any] = []
+
+    class Encoding:
+        def encode(self, text: str, *, disallowed_special: tuple[()]) -> list[int]:
+            assert disallowed_special == ()
+            return [1, 2, 3]
+
+    def get_encoding(name: str) -> Encoding:
+        observed.append(name)
+        return Encoding()
+
+    llm_types._encoding.cache_clear()
+    monkeypatch.setattr(registry, "ENCODINGS", {"cl100k_base": Encoding()})
+    monkeypatch.setattr(tiktoken, "get_encoding", get_encoding)
+    try:
+        assert estimate_tokens({"code": "<|endoftext|>"}) == 131
+        assert estimate_tokens("another input") == 131
+        assert observed == ["cl100k_base"]
+    finally:
+        llm_types._encoding.cache_clear()
+
+
+def test_tokenizer_cold_cache_falls_back_without_network(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import tiktoken
+    from tiktoken import registry
+
+    llm_types._encoding.cache_clear()
+    monkeypatch.setattr(registry, "ENCODINGS", {})
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / "missing-cache"))
+    monkeypatch.setattr(
+        tiktoken, "get_encoding", lambda name: pytest.fail("cold cache must not download")
+    )
+    value = {"code": "变量 = 123\n"}
+    try:
+        assert (
+            estimate_tokens(value)
+            == len(json.dumps(value, ensure_ascii=False).encode("utf-8")) // 3 + 128
+        )
+    finally:
+        llm_types._encoding.cache_clear()
+
+
+def test_tokenizer_load_failure_is_cached_and_uses_byte_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tiktoken
+    from tiktoken import registry
+
+    calls: list[str] = []
+
+    def unavailable(name: str) -> None:
+        calls.append(name)
+        raise OSError("offline")
+
+    llm_types._encoding.cache_clear()
+    monkeypatch.setattr(registry, "ENCODINGS", {"cl100k_base": object()})
+    monkeypatch.setattr(tiktoken, "get_encoding", unavailable)
+    try:
+        assert estimate_tokens("abc") == len(b'"abc"') // 3 + 128
+        assert estimate_tokens("abc") == 129 and calls == ["cl100k_base"]
+    finally:
+        llm_types._encoding.cache_clear()
 
 
 @pytest.fixture(autouse=True)

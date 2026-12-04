@@ -9,6 +9,52 @@ from review_agent.diff.resolver import resolve_comment, validate_python_suggesti
 from review_agent.models import CandidateComment, DiffHunk, DiffLine, FileDiff, ResolvedComment
 
 
+@pytest.mark.parametrize(
+    "prefix,suggestion,expected",
+    [
+        ("", "return functools.partial(value)", False),
+        ("import functools\n", "return functools.partial(value)", True),
+        ("import functools as ft\n", "return ft.partial(value)", True),
+        ("import functools as ft\n", "return functools.partial(value)", False),
+        ("from functools import partial as bind\n", "return bind(value)", True),
+        ("import os.path\n", "return os.path.basename(value)", True),
+        ("", "return len(value)", True),
+        ("", "return value.name", True),
+        ("", "saved = value\nreturn saved", True),
+        ("", "return (saved := value) and saved", True),
+        ("", "return [item for item in value]", True),
+        ("", "with open(value) as stream:\n    return stream.read()", True),
+        ("", "for item in value:\n    return item", True),
+        ("", "try:\n    return value()\nexcept Exception as exc:\n    return str(exc)", True),
+        ("def helper(value):\n    return value\n", "return helper(value)", True),
+        ("class Box:\n    pass\n", "return Box()", True),
+        ("async def helper(value):\n    return value\n", "return helper(value)", True),
+        ("", "return missing(value)", False),
+    ],
+)
+def test_suggestion_checks_new_name_bindings(prefix: str, suggestion: str, expected: bool) -> None:
+    text = prefix + "def f(value):\n    return value\n"
+    line = len(text.splitlines())
+    assert validate_python_suggestion(text, line, line, suggestion) is expected
+
+
+def test_suggestion_preserves_preexisting_unknown_loads_and_ignores_unrelated_ones() -> None:
+    original = "outside = old_unknown()\ndef f(value):\n    return missing(value)\n"
+    assert validate_python_suggestion(original, 3, 3, "return missing(value, 1)")
+    assert not validate_python_suggestion(original, 3, 3, "return brand_new(value)")
+
+
+@pytest.mark.parametrize("imported", [False, True])
+def test_resolved_suggestion_flag_for_functools(imported: bool) -> None:
+    text = ("import functools\n" if imported else "") + "def f(value):\n    return value\n"
+    line = len(text.splitlines())
+    file = _file(["    return value"], start=line, content=text)
+    result = resolve_comment(
+        _candidate("return value", suggestion="return functools.partial(value)"), [file]
+    )
+    assert result.start_line == line and result.suggestion_valid is imported
+
+
 def _candidate(code: str, path: str = "app.py", suggestion: str | None = None) -> CandidateComment:
     return CandidateComment(
         path=path,
