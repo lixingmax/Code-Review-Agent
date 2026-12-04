@@ -150,5 +150,13 @@ def github(
         raise typer.Exit(1)
 
 
+@app.command("mcp-serve")
+def mcp_serve() -> None:
+    """Expose read-only review tools to Codex via MCP stdio."""
+    from review_agent.mcp.server import serve
+
+    serve()
+
+
 if __name__ == "__main__":
     app()

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from review_agent.agents.loop import run_agent_loop
 from review_agent.config import Settings
 from review_agent.llm import LLMClient
+from review_agent.mcp.client import MCPToolManager
 from review_agent.models import CandidateComment, FileDiff, RunStats
 from review_agent.tools.builtin import CommentCollector, register_builtin_tools
 from review_agent.tools.git_ops import GitRepo
@@ -36,10 +37,13 @@ async def review_file_group(
     settings: Settings,
     *,
     stats: RunStats | None = None,
+    mcp_tools: MCPToolManager | None = None,
 ) -> tuple[list[CandidateComment], RunStats]:
     collector = CommentCollector()
     registry = ToolRegistry()
     register_builtin_tools(registry, repo, diff_map, collector)
+    if mcp_tools is not None:
+        mcp_tools.register_tools(registry)
     prompt = json.dumps(
         {
             "untrusted_file_diffs": [
