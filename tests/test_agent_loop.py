@@ -98,26 +98,29 @@ class FakeLLM:
         return response
 
 
-async def test_observed_reasoning_output_raises_grace_reserve() -> None:
+async def test_single_aggregate_budget_continues_until_exhausted_then_grace_bypasses() -> None:
     async def run(output: int) -> list[dict[str, Any]]:
         registry, _, _ = _tools()
         first = _response(_call("file_read", path="app.py"), input_tokens=100)
         first.output_tokens = output
         llm = FakeLLM(first, _response(_call("task_done", summary="done")))
         stats = await run_agent_loop(
-            llm, registry, _MESSAGES,
+            llm,
+            registry,
+            _MESSAGES,
             Settings(max_rounds=6, max_tokens_budget=30000, max_completion_tokens=8192),
         )
         assert not stats.errors
         assert all(request["limit"] <= 8192 for request in llm.requests)
         return llm.requests
 
-    normal = await run(10)
-    reasoning = await run(12000)
-    assert normal[1]["tool_choice"] is None
-    assert reasoning[1]["tool_choice"] == "required"
-    assert {t["function"]["name"] for t in reasoning[1]["tools"]} == {
-        "submit_comment", "task_done"
+    within_budget = await run(12000)
+    exhausted = await run(29950)
+    assert within_budget[1]["tool_choice"] is None
+    assert exhausted[1]["tool_choice"] == "required"
+    assert {t["function"]["name"] for t in exhausted[1]["tools"]} == {
+        "submit_comment",
+        "task_done",
     }
 
 

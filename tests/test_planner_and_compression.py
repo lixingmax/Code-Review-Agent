@@ -254,18 +254,17 @@ async def test_below_threshold_does_not_summarize(window: int) -> None:
     assert not llm.requests
 
 
-async def test_remaining_group_budget_triggers_early_compression() -> None:
+async def test_low_remaining_budget_alone_does_not_trigger_premature_compression() -> None:
     original = history()
     settings = Settings(context_window=64000, max_tokens_budget=32000)
     stats = RunStats(input_tokens=2000)
-    llm = FakeLLM(response("f0.py: verified evidence; preserve return value.name"))
+    llm = FakeLLM()
     llm.max_attempts = 3
     assert estimate_tokens({"messages": original, "tools": []}) < settings.context_window * 0.7
     assert estimate_tokens({"messages": original, "tools": []}) > (32000 - 2000) * 0.35
     compact = await compress_history(llm, original, [], settings, stats, frozen=original[:2])
-    assert len(llm.requests) == 1 and stats.total_tokens == 2040
-    assert compact[:1] == original[:1] and compact[2:] == original[-4:]
-    assert estimate_tokens(compact) < estimate_tokens(original)
+    assert not llm.requests and compact == original and stats.total_tokens == 2000
+    assert stats.loop_stop_reason != "compression_limit"
 
 
 async def test_compact_correction_keeps_previously_compressed_evidence() -> None:

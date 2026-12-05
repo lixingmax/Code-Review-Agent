@@ -175,14 +175,14 @@ async def review_comments(
     if batch:
         batches.append(batch)
     removed: dict[str, Assessment] = {}
-    attempts = max(1, int(getattr(llm, "max_attempts", 1)))
     for batch in batches:
         messages = _messages(batch)
         estimate = estimate_tokens({"messages": messages, "tools": [_TOOL]})
         limit = min(
-            2048,
+            4096,
+            settings.max_completion_tokens,
             settings.context_window - estimate,
-            (settings.max_tokens_budget - stats.total_tokens) // attempts - estimate,
+            (settings.max_tokens_budget - stats.total_tokens) - estimate,
         )
         if limit < 256 * len(batch):
             emit("critic.skipped", reason="insufficient_budget", finding_ids=[i["finding"]["id"] for i in batch])

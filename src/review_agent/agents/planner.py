@@ -42,9 +42,12 @@ async def plan_review_risks(
     ]
     estimate = estimate_tokens({"messages": messages, "tools": []})
     remaining = settings.max_tokens_budget - stats.total_tokens
-    attempts = max(1, int(getattr(llm, "max_attempts", 1)))
-    limit = min(1024, settings.max_completion_tokens, settings.context_window - estimate,
-                remaining // (5 * attempts) - estimate)
+    limit = min(
+        2048,
+        settings.max_completion_tokens,
+        settings.context_window - estimate,
+        remaining - estimate,
+    )
     if limit < 128:
         emit("plan.skipped", reason="insufficient_budget_or_context")
         logger.info("PLAN_TASK skipped: insufficient budget or context")
@@ -112,12 +115,10 @@ async def plan_groups(
         },
     ]
     estimate = estimate_tokens({"messages": messages, "tools": []})
-    attempts = max(1, int(getattr(llm, "max_attempts", 1)))
-    # Retain at least half the remaining budget for the actual review.
     limit = min(
         1024,
         settings.context_window - estimate,
-        (settings.max_tokens_budget - stats.total_tokens) // (2 * attempts) - estimate,
+        (settings.max_tokens_budget - stats.total_tokens) - estimate,
     )
     if limit < 1:
         logger.warning("Planner skipped: insufficient context or token budget")

@@ -96,5 +96,6 @@ async def review_file_group(
         review_messages(files, diff_map, review_plan=review_plan, prior_findings=prior_findings),
         settings,
         stats=stats,
+        review_paths=[file.path for file in files],
     )
     return collector.comments, stats

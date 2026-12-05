@@ -7,7 +7,7 @@ from typing import Any
 
 from review_agent.config import Settings
 from review_agent.llm.base import LLMProvider
-from review_agent.llm.budget import attempt_allowance
+from review_agent.llm.budget import attempt_allowance, final_submission_bypass
 from review_agent.llm.types import (
     LLMRequest,
     LLMRequestError,
@@ -68,10 +68,17 @@ class LLMGateway:
         limit = request.max_output_tokens
         charged_input = charged_output = 0
         attempt = transient_failures = 0
+        bypass = final_submission_bypass.get()
         while True:
-            if (self.usage.input_tokens + self.usage.output_tokens + estimate + limit > self._budget
-                    or (attempt_allowance.get() is not None and
-                        charged_input + charged_output + estimate + limit > attempt_allowance.get())):
+            if not bypass and (
+                self.usage.input_tokens + self.usage.output_tokens + estimate + limit
+                > self._budget
+                or (
+                    attempt_allowance.get() is not None
+                    and charged_input + charged_output + estimate + limit
+                    > attempt_allowance.get()
+                )
+            ):
                 raise LLMRequestError(
                     "Insufficient budget for another model attempt.",
                     attempt,

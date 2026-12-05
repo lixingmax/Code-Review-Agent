@@ -89,10 +89,7 @@ async def review_group_session(
     rounds = 0
     for pass_id in range(1, settings.max_review_passes + 1):
         before = stats.total_tokens
-        remaining = max(0, settings.max_tokens_budget - before)
-        allowance = (
-            remaining * 3 // 5 if pass_id == 1 and settings.max_review_passes > 1 else remaining
-        )
+        allowance = max(0, settings.max_tokens_budget - before)
         messages = review_messages(
             files,
             diff_map,
@@ -105,8 +102,7 @@ async def review_group_session(
             repo, diff_map, CommentCollector(), extra.get("mcp_tools")
         ).schemas()
         input_tokens = estimate_tokens({"messages": messages, "tools": tools})
-        review_limit = allowance * 4 // 5 if settings.enable_critic else allowance
-        if review_limit < input_tokens + 2048 or settings.context_window < input_tokens + 2048:
+        if allowance < input_tokens + 2048 or settings.context_window < input_tokens + 2048:
             with scope(pass_id=pass_id):
                 emit("pass.skipped", reason="insufficient_budget_to_start")
             stats.pass_details.append(
@@ -126,7 +122,6 @@ async def review_group_session(
             local = RunStats()
             stage = settings.model_copy(update={"max_tokens_budget": allowance})
             budget = BudgetClient(llm, allowance)
-            review_limit = allowance * 4 // 5 if settings.enable_critic else allowance
             options = {**extra}
             if pass_id == 1 and review_plan:
                 options["review_plan"] = review_plan
@@ -134,11 +129,11 @@ async def review_group_session(
                 options["prior_findings"] = kept
             try:
                 candidates, local = await reviewer(
-                    BudgetClient(budget, review_limit),
+                    budget,
                     repo,
                     files,
                     diff_map,
-                    stage.model_copy(update={"max_tokens_budget": review_limit}),
+                    stage,
                     stats=local,
                     **options,
                 )
