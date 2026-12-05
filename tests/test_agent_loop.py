@@ -73,10 +73,22 @@ class FakeLLM:
         self.requests: list[dict[str, Any]] = []
 
     async def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, max_output_tokens: int
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        max_output_tokens: int,
+        tool_choice: str | None = None,
     ) -> LLMResponse:
         self.requests.append(
-            deepcopy({"messages": messages, "tools": tools, "limit": max_output_tokens})
+            deepcopy(
+                {
+                    "messages": messages,
+                    "tools": tools,
+                    "limit": max_output_tokens,
+                    "tool_choice": tool_choice,
+                }
+            )
         )
         if not self.responses:
             raise AssertionError("unexpected model request")
@@ -158,6 +170,44 @@ async def test_read_submit_done_and_token_accounting() -> None:
     assert _MESSAGES[0]["content"] == "Review."
 
 
+async def test_grace_and_compact_low_budget_correction_require_tools() -> None:
+    registry, collector, reads = _tools()
+    first = _response(_call("file_read", path="ok"))
+    first.content = _token_text(3500)
+    bad = LLMResponse(
+        tool_calls=[_call("file_read", path="forbidden")], input_tokens=7000, output_tokens=10
+    )
+    llm = FakeLLM(first, bad, _response(_call("submit_comment", comments=[_comment()])))
+    settings = Settings(max_rounds=1, max_tokens_budget=10000)
+    stats = await run_agent_loop(llm, registry, _MESSAGES, settings)
+    assert len(llm.requests) == 3 and len(collector.comments) == 1 and reads == ["ok"]
+    assert not stats.errors and stats.total_tokens <= 10000
+    assert llm.requests[0]["tool_choice"] is None
+    assert [r["tool_choice"] for r in llm.requests[1:]] == ["required", "required"]
+    correction = llm.requests[-1]
+    assert correction["messages"][:2] == _MESSAGES
+    assert not any(m["role"] in {"assistant", "tool"} for m in correction["messages"])
+    remaining = 10000 - 30 - 7010
+    assert (
+        estimate_tokens({"messages": correction["messages"], "tools": correction["tools"]})
+        + correction["limit"]
+        <= remaining
+    )
+    assert "return value.name" in json.dumps(correction["messages"])
+    assert estimate_tokens(llm.requests[1]["messages"]) > estimate_tokens(correction["messages"])
+
+
+@pytest.mark.parametrize(
+    "category", ["timeout", "rate_limit", "budget_exceeded", "connection_error"]
+)
+async def test_loop_reports_safe_failure_category(category: str) -> None:
+    registry, _, _ = _tools()
+    llm = FakeLLM(LLMRequestError("sk-secret response body", attempts=1, category=category))
+    stats = await run_agent_loop(llm, registry, _MESSAGES, Settings())
+    assert f"Model call failed: {category}" in stats.errors
+    assert "secret" not in str(stats.errors) and "LLMRequestError" not in str(stats.errors)
+
+
 @pytest.mark.parametrize("budget,rounds", [(100000, 3), (200000, 6)])
 async def test_medium_context_explores_multiple_rounds_before_grace(
     budget: int, rounds: int
@@ -222,9 +272,8 @@ async def test_final_submission_gets_one_correction_with_feedback(failure: str) 
         "task_done",
     }
     if failure != "text_only":
-        feedback = [m for m in correction["messages"] if m["role"] == "tool"][-1]
-        assert feedback["tool_call_id"] == bad.tool_calls[0].id
-        assert "error" in json.loads(feedback["content"])
+        assert "error" in json.dumps(correction["messages"])
+        assert not any(m["role"] == "tool" for m in correction["messages"])
 
 
 async def test_final_correction_can_finish_with_no_findings() -> None:
@@ -278,19 +327,26 @@ async def test_final_correction_cannot_exceed_remaining_budget(exhausted: str) -
         input_tokens=9960 if exhausted == "tokens" else 20,
         output_tokens=10,
     )
-    llm = FakeLLM(_response(_call("file_read", path="ok")), bad)
+    llm = FakeLLM(
+        _response(_call("file_read", path="ok")),
+        bad,
+        _response(_call("task_done", summary="done")),
+    )
     settings = Settings(
         max_rounds=1,
         max_tokens_budget=10000,
         context_window=3000 if exhausted == "context" else 64000,
     )
     stats = await run_agent_loop(llm, registry, _MESSAGES, settings)
-    assert len(llm.requests) == 2 and reads == ["ok"]
+    assert len(llm.requests) == (2 if exhausted == "tokens" else 3) and reads == ["ok"]
     assert stats.total_tokens <= settings.max_tokens_budget
-    assert any(
-        "Insufficient token/context budget for final submission correction" in error
-        for error in stats.errors
-    )
+    if exhausted == "tokens":
+        assert any(
+            "Insufficient token/context budget for final submission correction" in error
+            for error in stats.errors
+        )
+    else:
+        assert not stats.errors  # Bulky failed response no longer blocks compact recovery.
 
 
 @pytest.mark.parametrize("normal", [False, True])

@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 
 from review_agent.config import Settings
 from review_agent.llm.types import LLMRequest, LLMResponse, ProviderError, ToolCall
@@ -27,21 +27,42 @@ class OpenAICompatAdapter:
 
     async def invoke(self, request: LLMRequest) -> LLMResponse:
         if self._closed:
-            raise ProviderError("Model adapter is closed.", transient=False)
+            raise ProviderError(
+                "Model adapter is closed.", transient=False, category="gateway_closed"
+            )
         try:
+            options = (
+                {"tool_choice": request.tool_choice} if request.tool_choice is not None else {}
+            )
             raw = await self._sdk.chat.completions.create(
                 model=request.model,
                 messages=request.messages,
                 tools=request.tools,
                 max_tokens=request.max_output_tokens,
+                **options,
             )
         except (APIConnectionError, APIStatusError, TimeoutError) as exc:
             transient = isinstance(exc, (APIConnectionError, TimeoutError)) or (
                 isinstance(exc, APIStatusError)
                 and (exc.status_code == 429 or 500 <= exc.status_code < 600)
             )
+            category = "api_error"
+            if isinstance(exc, (APITimeoutError, TimeoutError)):
+                category = "timeout"
+            elif isinstance(exc, APIConnectionError):
+                category = "connection_error"
+            elif exc.status_code == 429:
+                category = "rate_limit"
+            elif exc.status_code in {400, 422} and request.tool_choice == "required":
+                # Inspect only to classify; never retain or display endpoint response text.
+                detail = str(exc.body).lower()
+                if "tool_choice" in detail and any(
+                    word in detail
+                    for word in ("unsupported", "not support", "not allowed", "invalid", "unknown")
+                ):
+                    category = "tool_choice_unsupported"
             raise ProviderError(
-                f"Model request failed ({type(exc).__name__}).", transient=transient
+                "Model request failed.", transient=transient, category=category
             ) from None
         except Exception:  # noqa: BLE001 -- never expose SDK bodies or credentials.
             raise ProviderError("Model request failed.", transient=False) from None

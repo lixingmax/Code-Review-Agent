@@ -154,9 +154,7 @@ async def _run_review(
 ) -> ReviewReport:
     """Run the existing pipeline inside the lifetime of optional MCP connections."""
     try:
-        hints = (
-            await asyncio.to_thread(scan_files, files) if settings.enable_static_scan else []
-        )
+        hints = await asyncio.to_thread(scan_files, files) if settings.enable_static_scan else []
     except Exception as exc:  # noqa: BLE001 -- optional scanners must not stop review.
         logger.warning("Static scanning unavailable: %s", type(exc).__name__)
         hints = []
@@ -165,7 +163,7 @@ async def _run_review(
     remaining = max(0, settings.max_tokens_budget - report.stats.total_tokens)
     # Keep a shared reserve for independent verification after all groups finish.
     review_budget = remaining * 4 // 5 if settings.enable_critic else remaining
-    allowance = review_budget // max(1, len(groups))
+    allowances = _group_budgets(groups, review_budget)
     semaphore = asyncio.Semaphore(settings.max_concurrency)
     diff_map = {file.path: file for file in all_diffs}
 
@@ -173,6 +171,7 @@ async def _run_review(
         index: int, group: list[FileDiff]
     ) -> tuple[list[CandidateComment], RunStats]:
         stats = RunStats()
+        allowance = allowances[index - 1]
         if allowance < 1:
             stats.errors.append("Insufficient review budget for this group.")
             return [], stats
@@ -217,9 +216,7 @@ async def _run_review(
                             f"Reviewer group {index} close failed: {type(exc).__name__}"
                         )
 
-    results = await asyncio.gather(
-        *(review_group(i, group) for i, group in enumerate(groups, 1))
-    )
+    results = await asyncio.gather(*(review_group(i, group) for i, group in enumerate(groups, 1)))
     candidates: list[CandidateComment] = []
     for index, (comments, stats) in enumerate(results, 1):
         candidates.extend(comments)
@@ -239,3 +236,21 @@ async def _run_review(
         )
     report.comments = deduplicate(report.comments)
     return report
+
+
+def _group_budgets(groups: list[list[FileDiff]], budget: int) -> list[int]:
+    """Assign a small floor then distribute every remaining token by diff weight."""
+    if not groups:
+        return []
+    budget = max(0, budget)
+    floor = min(4096, budget // (2 * len(groups)))
+    weights = [max(1, estimate_tokens([f.raw_patch for f in group])) for group in groups]
+    distributable = budget - floor * len(groups)
+    total = sum(weights)
+    shares = [floor + distributable * weight // total for weight in weights]
+    order = sorted(
+        range(len(groups)), key=lambda i: distributable * weights[i] % total, reverse=True
+    )
+    for i in order[: budget - sum(shares)]:
+        shares[i] += 1
+    return shares

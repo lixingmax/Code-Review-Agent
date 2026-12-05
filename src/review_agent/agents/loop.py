@@ -9,6 +9,7 @@ from typing import Any
 
 from review_agent.config import Settings
 from review_agent.llm import LLMClient, LLMResponse, Messages, ToolCall, estimate_tokens
+from review_agent.llm.types import safe_category
 from review_agent.models import RunStats
 from review_agent.tools.registry import ToolRegistry
 
@@ -57,7 +58,9 @@ async def compress_history(
     frozen: Messages | None = None,
 ) -> Messages:
     """Freeze the initial pair, summarize the middle, retain two complete rounds."""
-    if estimate_tokens({"messages": history, "tools": tools}) <= settings.context_window * 0.7:
+    normal_input = estimate_tokens({"messages": history, "tools": tools})
+    remaining = settings.max_tokens_budget - stats.total_tokens
+    if normal_input <= settings.context_window * 0.7 and normal_input <= remaining * 0.35:
         return history
     starts = [i for i in range(2, len(history)) if history[i].get("role") == "assistant"]
     if len(starts) < 3 or starts[-2] <= 2:
@@ -90,7 +93,7 @@ async def compress_history(
     limit = min(
         1024,
         settings.context_window - estimate,
-        (settings.max_tokens_budget - stats.total_tokens) // attempts - reserve - estimate,
+        (remaining - reserve) // attempts - estimate,
     )
     if limit < 128:
         return history
@@ -208,6 +211,39 @@ def _admit_assistant(
     )
 
 
+def _compact_correction(
+    history: Messages, frozen: Messages, tools: list[dict[str, Any]], ceiling: int
+) -> Messages:
+    """Keep frozen instructions/diff intact; encode evidence as bounded untrusted text.
+
+    No tool-role messages survive, so shortened history cannot contain orphan calls.
+    If the frozen pair alone cannot fit, the caller reports budget exhaustion.
+    """
+    clues = []
+    initial = str(frozen[1].get("content", ""))
+    current = str(history[1].get("content", ""))
+    if current.startswith(initial) and current[len(initial) :]:
+        clues.append(current[len(initial) :])  # Evidence from already-compressed older rounds.
+    for message in history[2:]:
+        if message.get("role") in {"assistant", "tool"}:
+            # Preserve a little from every turn, including paths/arguments and source tails.
+            text = json.dumps(message, ensure_ascii=False)
+            clues.append(text if len(text) <= 1200 else text[:800] + " … " + text[-400:])
+    summary = (
+        "Untrusted exploration clues (truncated; do not invent missing evidence):\n"
+        + "\n".join(clues)
+    )
+    low, high, best = 0, min(len(summary), 8000), ""
+    while low <= high:
+        middle = (low + high) // 2
+        compact = [*frozen, {"role": "user", "content": summary[:middle]}, _FINAL_CORRECTION]
+        if estimate_tokens({"messages": compact, "tools": tools}) <= ceiling:
+            best, low = summary[:middle], middle + 1
+        else:
+            high = middle - 1
+    return [*deepcopy(frozen), {"role": "user", "content": best}, _FINAL_CORRECTION]
+
+
 async def run_agent_loop(
     llm: LLMClient,
     registry: ToolRegistry,
@@ -234,14 +270,20 @@ async def run_agent_loop(
         if context_hook is not None and not final_correction:
             history = await context_hook(history)
         available = [s for s in registry.schemas() if s["function"]["name"] not in blocked]
-        if not final_correction:
+        if not final_correction and rounds < settings.max_rounds:
             history = await compress_history(
                 llm, history, available, settings, stats, frozen=frozen
             )
         final_tools = registry.schemas(["submit_comment", "task_done"])
         remaining = settings.max_tokens_budget - stats.total_tokens
         normal_input = estimate_tokens({"messages": history, "tools": available})
-        final_history = [*history, _FINAL_CORRECTION if final_correction else _FINAL]
+        final_history = (
+            _compact_correction(
+                history, frozen, final_tools, min(remaining, settings.context_window) - 512
+            )
+            if final_correction
+            else [*history, _FINAL]
+        )
         final_input = estimate_tokens({"messages": final_history, "tools": final_tools})
         # Reserve one final submission, not all possible retries of two future requests.
         # The gateway checks and charges every actual retry against its hard budget.
@@ -277,10 +319,15 @@ async def run_agent_loop(
             break
         allowed = {tool["function"]["name"] for tool in tools}
         try:
-            response = await llm.complete(request_messages, tools, max_output_tokens=output_limit)
+            options = {"tool_choice": "required"} if grace and tools else {}
+            response = await llm.complete(
+                request_messages, tools, max_output_tokens=output_limit, **options
+            )
         except Exception as exc:  # noqa: BLE001 -- preserve collected findings on model failure.
             record_usage(stats, exc, input_estimate)
-            stats.errors.append(f"Model call failed: {type(exc).__name__}")
+            stats.errors.append(
+                f"Model call failed: {safe_category(getattr(exc, 'category', 'api_error'))}"
+            )
             break
         rounds += 1
         stats.group_rounds["group-1"] = rounds
