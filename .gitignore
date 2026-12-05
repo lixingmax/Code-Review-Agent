@@ -22,6 +22,7 @@ dist/
 
 # Evaluation outputs; input datasets remain versionable
 /eval/outputs/
+/eval/judge.env
 
 # 本地 VS Code 配置
 /.vscode/
