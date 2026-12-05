@@ -107,6 +107,7 @@ uv run review-agent github --repo owner/name --pr 123 --workspace /path/to/your-
 
 ```toml
 [mcp_servers.review_agent]
+# Windows 示例；macOS / Linux 请改为 "<path/to/code-review>/.venv/bin/python"
 command = "<path/to/code-review>/.venv/Scripts/python.exe"
 args = ["-m", "review_agent.mcp.server"]
 cwd = "<path/to/code-review>"
