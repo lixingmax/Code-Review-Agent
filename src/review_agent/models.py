@@ -1,7 +1,7 @@
 """Shared data contracts; no Git operations, model calls or file reads here."""
 
 from pathlib import PureWindowsPath
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -146,6 +146,10 @@ class RunStats(DataModel):
     critic_filtered: NonNegativeInt = 0
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    loop_stop_reason: Literal["unknown", "task_done", "tool_round_limit", "budget_limit", "compression_limit", "failed"] = "unknown"
+    pass_details: list[dict[str, Any]] = Field(default_factory=list)
+    trace_status: Literal["disabled", "active", "complete", "failed"] = "disabled"
+    trace_path: str | None = None
 
     @property
     def total_tokens(self) -> int:

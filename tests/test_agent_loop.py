@@ -761,7 +761,7 @@ async def test_full_pipeline_resolves_and_validates_suggestion_without_writing(
             _call("submit_comment", comments=[_comment()]), _call("task_done", summary="done")
         ),
     )
-    report = await review_local(root, base, settings=Settings(), llm=llm)
+    report = await review_local(root, base, settings=Settings(max_review_passes=1), llm=llm)
     assert len(report.comments) == 1 and not report.stats.errors
     assert report.comments[0].start_line == 2 and report.comments[0].suggestion_valid
     assert report.comments[0].suggestion_code.startswith("    return")
@@ -817,8 +817,8 @@ async def test_pipeline_closes_created_gateway_on_success_and_failure(
             raise RuntimeError("offline reviewer failure")
 
         monkeypatch.setattr(pipeline_module, "review_file_group", broken_review)
-        with pytest.raises(RuntimeError, match="offline reviewer failure"):
-            await review_local(repo[0], repo[1], settings=Settings())
+        report = await review_local(repo[0], repo[1], settings=Settings())
+        assert any("Reviewer pass failed" in error for error in report.stats.errors)
     else:
         report = await review_local(repo[0], repo[1], settings=Settings())
         assert not report.stats.errors
@@ -859,3 +859,54 @@ def test_cli_json_output_and_errors(
         == ReviewReport()
     )
     assert CliRunner().invoke(cli.app, ["local", "--max-rounds", "0"]).exit_code != 0
+
+
+
+@pytest.mark.parametrize("max_rounds", [1,4])
+async def test_reasoning_is_preserved_into_normal_and_grace_requests(max_rounds: int) -> None:
+    registry, collector, reads = _tools()
+    reasoning = "offline state marker: verify the already-read caller"
+    first = _response(_call("file_read",path="app.py"))
+    first.reasoning_content = reasoning
+    llm = FakeLLM(first,_response(_call("task_done",summary="done")))
+    stats = await run_agent_loop(llm,registry,_MESSAGES,Settings(max_rounds=max_rounds))
+    assistant = next(m for m in llm.requests[1]["messages"] if m["role"] == "assistant")
+    assert assistant["reasoning_content"] == reasoning
+    assert assistant["tool_calls"] == [c.to_message() for c in first.tool_calls]
+    assert collector.done and reads == ["app.py"] and not stats.errors
+
+
+async def test_large_reasoning_is_bounded_without_discarding_tool_call() -> None:
+    registry, collector, reads = _tools()
+    reasoning = _token_text(10000)
+    first = _response(_call("file_read",path="app.py"))
+    first.reasoning_content = reasoning
+    llm = FakeLLM(first,_response(_call("task_done",summary="done")))
+    stats = await run_agent_loop(llm,registry,_MESSAGES,Settings(context_window=5000,max_rounds=1))
+    assistant = next(m for m in llm.requests[1]["messages"] if m["role"] == "assistant")
+    assert assistant["reasoning_content"] and len(assistant["reasoning_content"]) < len(reasoning)
+    assert "output shortened" in assistant["reasoning_content"]
+    assert first.reasoning_content == reasoning
+    assert collector.done and reads == ["app.py"] and not stats.errors and not stats.warnings
+    assert estimate_tokens({"messages":llm.requests[1]["messages"],"tools":llm.requests[1]["tools"]}) < 5000
+
+
+@pytest.mark.parametrize("failed", [False,True])
+async def test_compression_accepts_reasoning_history_without_error_log_leak(failed: bool, caplog: pytest.LogCaptureFixture) -> None:
+    from review_agent.agents.loop import compress_history
+    from review_agent.models import RunStats
+    history = deepcopy(_MESSAGES)
+    reasoning = "OFFLINE_REASONING_SENTINEL\n" + _token_text(2300)
+    for _ in range(4):
+        call = _call("file_read",path="app.py")
+        history.extend([LLMResponse(tool_calls=[call],reasoning_content=reasoning).to_message(),
+                        {"role":"tool","tool_call_id":call.id,"content":"source evidence"}])
+    original = deepcopy(history)
+    result = TimeoutError("OFFLINE_REASONING_SENTINEL") if failed else LLMResponse(content="paths reviewed; pending caller",input_tokens=10,output_tokens=5)
+    llm = FakeLLM(result)
+    compact = await compress_history(llm,history,[],Settings(context_window=8000,max_tokens_budget=60000),RunStats())
+    summarized = json.loads(llm.requests[0]["messages"][1]["content"])["interactions"]
+    assert summarized[0]["reasoning_content"] == reasoning
+    assert history == original
+    assert compact == history if failed else len(compact) < len(history)
+    assert "OFFLINE_REASONING_SENTINEL" not in caplog.text

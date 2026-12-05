@@ -12,6 +12,7 @@ from review_agent.llm import LLMClient, LLMResponse, Messages, ToolCall, estimat
 from review_agent.llm.types import safe_category
 from review_agent.models import RunStats
 from review_agent.tools.registry import ToolRegistry
+from review_agent.tracing.context import emit, scope
 
 logger = logging.getLogger(__name__)
 ContextHook = Callable[[Messages], Awaitable[Messages]]
@@ -90,6 +91,7 @@ async def compress_history(
             ),
         },
     ]
+    event = emit("compression.started", reason="context_or_budget", input_tokens=normal_input, history=history)
     estimate = estimate_tokens({"messages": prompt, "tools": []})
     attempts = max(1, int(getattr(llm, "max_attempts", 1)))
     reserve = (
@@ -101,27 +103,41 @@ async def compress_history(
         (remaining - reserve) // attempts - estimate,
     )
     if limit < 128:
+        stats.loop_stop_reason = "compression_limit"
+        emit("compression.finished", accepted=False, reason="insufficient_budget", started_event_id=event)
         return history
     try:
-        response = await llm.complete(prompt, [], max_output_tokens=limit)
+        with scope(parent_event_id=event):
+            response = await llm.complete(prompt, [], max_output_tokens=limit)
         record_usage(stats, response, estimate)
     except Exception as exc:  # noqa: BLE001 -- preserve original evidence on summarizer failure.
         record_usage(stats, exc, estimate)
+        stats.loop_stop_reason = "compression_limit"
+        emit("compression.finished", accepted=False, reason="model_failure", started_event_id=event)
         logger.warning("Context summarization failed: %s", type(exc).__name__)
         return history
-    if not response.content.strip():
+    if (not response.content.strip() or len(response.content) > 4096
+            or response.finish_reason not in {None, "", "stop", "end_turn", "stop_sequence"}
+            or estimate_tokens(response.content) > limit):
+        stats.loop_stop_reason = "compression_limit"
+        emit("compression.finished", accepted=False, reason="invalid_summary", summary=response.content, started_event_id=event)
         return history
     compact = [
         history[0],
         {
             **history[1],
             "content": (
-                initial + marker + response.content[:4096] + "</previous_exploration_summary>"
+                initial + marker + response.content + "</previous_exploration_summary>"
             ),
         },
         *history[cut:],
     ]
-    if estimate_tokens(compact) >= estimate_tokens(history):
+    after = estimate_tokens({"messages": compact, "tools": tools})
+    accepted = after < normal_input and after < settings.context_window
+    emit("compression.finished", accepted=accepted, reason="accepted" if accepted else "not_smaller_or_full",
+         summary=response.content, input_tokens=normal_input, compact_tokens=after, started_event_id=event)
+    if not accepted:
+        stats.loop_stop_reason = "compression_limit"
         return history
     logger.info("Compressed exploration history, retaining two recent rounds")
     return compact
@@ -163,26 +179,31 @@ def _fit_message(
     pending: Messages,
 ) -> dict[str, Any]:
     """Bound newly admitted text; do not summarize or rewrite previous history."""
-    text = message.get("content") or ""
-
-    def size(content: str) -> int:
+    def size(candidate: dict[str, Any]) -> int:
         return estimate_tokens(
             {
-                "messages": [*history, {**message, "content": content}, *pending, _FINAL],
+                "messages": [*history, candidate, *pending, _FINAL],
                 "tools": tools,
             }
         )
 
-    if size(text) > ceiling:
+    # Preserve both fields verbatim when they fit. Shorten visible text first;
+    # only trim provider reasoning if keeping it in full would exceed the ceiling.
+    for key in ("content", "reasoning_content"):
+        if size(message) <= ceiling:
+            break
+        text = message.get(key) or ""
+        if not text:
+            continue
         low, high, best = 0, len(text), ""
         while low <= high:
             middle = (low + high) // 2
             candidate = text[:middle] + "\n[output shortened to reserve final submission]"
-            if size(candidate) <= ceiling:
+            if size({**message, key: candidate}) <= ceiling:
                 best, low = candidate, middle + 1
             else:
                 high = middle - 1
-        message["content"] = best
+        message[key] = best
     return message
 
 
@@ -195,6 +216,8 @@ def _admit_assistant(
 ) -> None:
     while response.tool_calls:
         minimal = {**response.to_message(), "content": ""}
+        if "reasoning_content" in minimal:
+            minimal["reasoning_content"] = ""
         if (
             estimate_tokens(
                 {
@@ -208,7 +231,8 @@ def _admit_assistant(
         largest = max(
             range(len(response.tool_calls)), key=lambda i: len(response.tool_calls[i].arguments)
         )
-        response.tool_calls.pop(largest)
+        omitted = response.tool_calls.pop(largest)
+        emit("tool.omitted", tool_call_id=omitted.id, name=omitted.name, reason="reserve_final_submission")
         warning = "Oversized tool requests omitted to preserve final submission."
         if warning not in stats.warnings:
             stats.warnings.append(warning)
@@ -274,6 +298,7 @@ async def run_agent_loop(
     done = False
     final_correction = False
     observed_output = 2048
+    stats.loop_stop_reason = "unknown"
     while not done:
         if context_hook is not None and not final_correction:
             history = await context_hook(history)
@@ -301,8 +326,10 @@ async def run_agent_loop(
             remaining - reserve - normal_input,
             settings.context_window - normal_input,
         )
+        compression_limited = stats.loop_stop_reason == "compression_limit"
         grace = (
-            final_correction
+            compression_limited
+            or final_correction
             or rounds >= settings.max_rounds
             or normal_allowance < 256
             or (
@@ -311,6 +338,9 @@ async def run_agent_loop(
             )
             or (normal_input + max(256, normal_allowance) > settings.context_window)
         )
+        if grace:
+            stats.loop_stop_reason = ("compression_limit" if compression_limited else
+                                      "tool_round_limit" if rounds >= settings.max_rounds else "budget_limit")
         tools = final_tools if grace else available
         request_messages = final_history if grace else history
         input_estimate = final_input if grace else normal_input
@@ -324,6 +354,7 @@ async def run_agent_loop(
             else normal_allowance
         )
         if output_limit < 1:
+            stats.loop_stop_reason = "budget_limit"
             phase = (
                 "final submission correction" if final_correction else "a final submission round"
             )
@@ -336,6 +367,7 @@ async def run_agent_loop(
                 request_messages, tools, max_output_tokens=output_limit, **options
             )
         except Exception as exc:  # noqa: BLE001 -- preserve collected findings on model failure.
+            stats.loop_stop_reason = "failed"
             record_usage(stats, exc, input_estimate)
             stats.errors.append(
                 f"Model call failed: {safe_category(getattr(exc, 'category', 'api_error'))}"
@@ -353,6 +385,8 @@ async def run_agent_loop(
             stats.warnings.append(
                 "Model requested more than 16 tool calls in one round; excess calls omitted."
             )
+            for omitted in response.tool_calls[16:]:
+                emit("tool.omitted", tool_call_id=omitted.id, name=omitted.name, reason="call_count_limit")
             response.tool_calls = response.tool_calls[:16]
         history = list(request_messages)
         ceiling = (
@@ -369,14 +403,19 @@ async def run_agent_loop(
         submitted = False
         for index, call in enumerate(response.tool_calls):
             if done or call.name not in allowed or call.name in blocked:
+                emit("tool.omitted", tool_call_id=call.id, name=call.name, reason="unavailable")
                 result = json.dumps(
                     {"error": "Tool unavailable; use another tool or submit current evidence."}
                 )
             else:
                 try:
                     arguments = parse_tool_arguments(call.arguments)
-                    result = await registry.execute(call.name, arguments)
+                    with scope(request_id=response.trace_request_id, parent_event_id=response.trace_event_id):
+                        dispatch_id = emit("tool.dispatch", tool_call_id=call.id, name=call.name)
+                        with scope(parent_event_id=dispatch_id):
+                            result = await registry.execute(call.name, arguments)
                 except (ValueError, TypeError) as exc:
+                    emit("tool.rejected", tool_call_id=call.id, name=call.name, reason="invalid_arguments")
                     result = json.dumps({"error": str(exc)})
                 if _failed(result):
                     if len(result) > 2048:
@@ -396,6 +435,8 @@ async def run_agent_loop(
                 else:
                     failures[call.name] = 0
                     done = call.name == "task_done"
+                    if done and not grace:
+                        stats.loop_stop_reason = "task_done"
                     submitted = submitted or call.name == "submit_comment"
             message = {"role": "tool", "tool_call_id": call.id, "content": result}
             history.append(

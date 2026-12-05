@@ -11,6 +11,7 @@ from review_agent.agents.loop import record_usage
 from review_agent.config import Settings
 from review_agent.llm import LLMClient, estimate_tokens
 from review_agent.models import DroppedComment, FileDiff, ResolvedComment, RunStats
+from review_agent.tracing.context import emit
 
 logger = logging.getLogger(__name__)
 _SYSTEM = """You are an independent code-review verifier, not another bug finder.
@@ -127,11 +128,13 @@ def _apply(decision: CriticDecision, items: list[dict[str, Any]]) -> dict[str, A
             )
         )
         if protected and assessment.verdict != "factually_contradicted":
+            emit("critic.deletion_vetoed", finding_id=identifier, reason="protected_finding")
             logger.warning("Critic deletion vetoed for protected finding")
             continue
         if assessment.verdict == "factually_contradicted":
             evidence = assessment.source_evidence.strip()
             if not evidence or evidence not in item["source_context"]:
+                emit("critic.deletion_vetoed", finding_id=identifier, reason="missing_matching_evidence")
                 logger.warning("Critic deletion vetoed: no matching source evidence")
                 continue
         dropped[identifier] = assessment
@@ -157,6 +160,7 @@ async def review_comments(
     for comment in comments:
         item = _payload(comment, file_map)
         if item is None:
+            emit("critic.skipped", finding_id=comment.id, reason="no_full_source_evidence")
             logger.warning("Critic kept finding without resolved full-source evidence")
             continue
         trial = [*batch, item]
@@ -181,6 +185,7 @@ async def review_comments(
             (settings.max_tokens_budget - stats.total_tokens) // attempts - estimate,
         )
         if limit < 256 * len(batch):
+            emit("critic.skipped", reason="insufficient_budget", finding_ids=[i["finding"]["id"] for i in batch])
             logger.warning("Critic kept findings: insufficient context or token budget")
             continue
         try:
@@ -188,6 +193,7 @@ async def review_comments(
             record_usage(stats, response, estimate)
         except Exception as exc:  # noqa: BLE001 -- fail open: never lose findings on provider failure.
             record_usage(stats, exc, estimate)
+            emit("critic.failed", reason=type(exc).__name__)
             logger.warning("Critic failed; keeping findings: %s", type(exc).__name__)
             continue
         try:
@@ -201,8 +207,10 @@ async def review_comments(
             else:
                 raw = response.content
             decision = CriticDecision.model_validate_json(raw)
+            emit("critic.decision", decision=decision.model_dump())
             removed.update(_apply(decision, batch))
         except (ValueError, TypeError, RecursionError):
+            emit("critic.failed", reason="invalid_decision")
             logger.warning("Invalid Critic decision; keeping findings")
     kept, dropped = [], []
     for comment in comments:
@@ -210,6 +218,7 @@ async def review_comments(
         if assessment is None:
             kept.append(comment)
         else:
+            emit("finding.dropped", finding_id=comment.id, reason=assessment.verdict, reasoning=assessment.reasoning)
             dropped.append(
                 DroppedComment(
                     comment=comment,

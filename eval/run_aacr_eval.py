@@ -228,6 +228,10 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
     settings = load_config()
     settings.max_tokens_budget = args.max_tokens_budget
     settings.max_rounds = args.max_rounds
+    if getattr(args, "max_review_passes", None) is not None:
+        if args.max_review_passes < 1:
+            raise ValueError("Review passes must be positive")
+        settings.max_review_passes = args.max_review_passes
     if args.max_tokens_budget < 1 or args.max_rounds < 1:
         raise ValueError("Budget and rounds must be positive")
     settings.mcp_servers = {}  # Fixed benchmark: no external or private tool context.
@@ -243,6 +247,8 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
         "budget": args.max_tokens_budget,
         "rounds": args.max_rounds,
         "context_window": settings.context_window,
+        "max_review_passes": settings.max_review_passes,
+        "max_completion_tokens": settings.max_completion_tokens,
         "max_concurrency": settings.max_concurrency,
         "filters": settings.filters.model_dump(),
         "enable_critic": settings.enable_critic,
@@ -303,6 +309,7 @@ def main() -> int:
     parser.add_argument("--cache", type=Path, default=ROOT / "eval/outputs/repos")
     parser.add_argument("--max-tokens-budget", type=int, default=200000)
     parser.add_argument("--max-rounds", type=int, default=12)
+    parser.add_argument("--max-review-passes", type=int, default=None)
     args = parser.parse_args()
     cases = freeze_subset(args.input, args.subset, args.limit)
     print(f"Frozen {len(cases)} cases: {args.subset}")

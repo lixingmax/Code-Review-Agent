@@ -89,9 +89,15 @@ class LLMResponse:
     output_tokens: int = 0
     attempts: int = 1
     estimated_usage: bool = False
+    finish_reason: str | None = None
+    trace_request_id: str | None = None
+    trace_event_id: str | None = None
+    reasoning_content: str | None = None
 
     def to_message(self) -> dict[str, Any]:
         message: dict[str, Any] = {"role": "assistant", "content": self.content or None}
+        if self.reasoning_content:
+            message["reasoning_content"] = self.reasoning_content
         if self.tool_calls:
             message["tool_calls"] = [call.to_message() for call in self.tool_calls]
         return message

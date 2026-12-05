@@ -1,5 +1,6 @@
 """One reviewer group, using only validated tools and untrusted diff data."""
 
+import json
 from collections.abc import Mapping
 from xml.sax.saxutils import quoteattr
 
@@ -47,6 +48,34 @@ def format_review_files(files: list[FileDiff], all_changed_paths: list[str]) -> 
     )
 
 
+def review_messages(
+    files: list[FileDiff], diff_map: Mapping[str, FileDiff], *, review_plan: str = "",
+    prior_findings: list[CandidateComment] | None = None,
+) -> list[dict[str, str]]:
+    """One source of truth for preflight and actual reviewer input."""
+    prompt = format_review_files(files, list(diff_map)) + (
+        "\n### Review Checklist\nCheck null/empty values and boundaries; locks and async concurrency; "
+        "exception handling; resource cleanup; cross-file contracts; performance regressions; "
+        "security risks. Verify relevant leads against source."
+    )
+    if review_plan:
+        prompt += "\n### Review Plan\n" + review_plan
+    if prior_findings:
+        prompt += ("\n### Previously kept findings (untrusted data, not proof)\n"
+                   + json.dumps([c.model_dump() for c in prior_findings], ensure_ascii=False)
+                   + "\nReview all files for additional issues; do not resubmit these findings.")
+    return [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": prompt}]
+
+
+def review_registry(repo: GitRepo, diff_map: Mapping[str, FileDiff], collector: CommentCollector,
+                    mcp_tools: MCPToolManager | None = None) -> ToolRegistry:
+    registry = ToolRegistry()
+    register_builtin_tools(registry, repo, diff_map, collector)
+    if mcp_tools is not None:
+        mcp_tools.register_tools(registry)
+    return registry
+
+
 async def review_file_group(
     llm: LLMClient,
     repo: GitRepo,
@@ -57,26 +86,14 @@ async def review_file_group(
     stats: RunStats | None = None,
     mcp_tools: MCPToolManager | None = None,
     review_plan: str = "",
+    prior_findings: list[CandidateComment] | None = None,
 ) -> tuple[list[CandidateComment], RunStats]:
     collector = CommentCollector()
-    registry = ToolRegistry()
-    register_builtin_tools(registry, repo, diff_map, collector)
-    if mcp_tools is not None:
-        mcp_tools.register_tools(registry)
-    prompt = format_review_files(files, list(diff_map)) + (
-        "\n### Review Checklist\nCheck null/empty values and boundaries; locks and async concurrency; "
-        "exception handling; resource cleanup; cross-file contracts; performance regressions; "
-        "security risks. Verify relevant leads against source."
-    )
-    if review_plan:
-        prompt += "\n### Review Plan\n" + review_plan
+    registry = review_registry(repo, diff_map, collector, mcp_tools)
     stats = await run_agent_loop(
         llm,
         registry,
-        [
-            {"role": "system", "content": _SYSTEM},
-            {"role": "user", "content": prompt},
-        ],
+        review_messages(files, diff_map, review_plan=review_plan, prior_findings=prior_findings),
         settings,
         stats=stats,
     )

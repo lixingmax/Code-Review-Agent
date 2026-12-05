@@ -431,3 +431,47 @@ async def test_gateway_closed_and_budget_errors_have_safe_categories() -> None:
         await client.complete(MESSAGES, [], max_output_tokens=10)
     assert failure.value.category == "gateway_closed"
     assert ProviderError("private", transient=False, category="private-key").category == "api_error"
+
+
+
+@pytest.mark.parametrize("attribute,extra,expected", [
+    ("attribute value", {"reasoning_content":"extra value"}, "attribute value"),
+    (None, {"reasoning_content":"extra value"}, "extra value"),
+    ("", {"reasoning_content":"extra value"}, "extra value"),
+    (None, None, None),
+    (None, [], None),
+    (17, {"reasoning_content":17}, None),
+])
+async def test_adapter_preserves_optional_reasoning_content(attribute: Any, extra: Any, expected: str | None) -> None:
+    message = SimpleNamespace(content=None, tool_calls=[], model_extra=extra)
+    if attribute is not None:
+        message.reasoning_content = attribute
+    raw = SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+    sdk, _ = sdk_returning(raw)
+    response = await OpenAICompatAdapter(Settings(),sdk=sdk).invoke(LLMRequest(MESSAGES,[],"test",100))
+    assert response.reasoning_content == expected
+    if expected:
+        assert response.to_message()["reasoning_content"] == expected
+    else:
+        assert "reasoning_content" not in response.to_message()
+
+
+@pytest.mark.parametrize("reasoning", [None, ""])
+def test_nonreasoning_messages_are_exactly_backward_compatible(reasoning: str | None) -> None:
+    assert LLMResponse(reasoning_content=reasoning).to_message() == {"role":"assistant","content":None}
+    call = ToolCall("task_done", '{"summary":"done"}', "call_fixed")
+    assert LLMResponse(content="reviewed",tool_calls=[call],reasoning_content=reasoning).to_message() == {
+        "role":"assistant", "content":"reviewed", "tool_calls":[call.to_message()]
+    }
+
+
+async def test_reasoning_roundtrip_reaches_next_sdk_request() -> None:
+    reasoning = "offline reasoning continuation marker"
+    first = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None,tool_calls=[],model_extra={"reasoning_content":reasoning}))],usage=None)
+    second = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="done",tool_calls=[]))],usage=None)
+    sdk, calls = sdk_returning(first,second)
+    adapter = OpenAICompatAdapter(Settings(),sdk=sdk)
+    response = await adapter.invoke(LLMRequest(MESSAGES,[],"test",100))
+    next_messages = [*MESSAGES,response.to_message(),{"role":"user","content":"continue"}]
+    await adapter.invoke(LLMRequest(next_messages,[],"test",100))
+    assert calls[1]["messages"][len(MESSAGES)]["reasoning_content"] == reasoning

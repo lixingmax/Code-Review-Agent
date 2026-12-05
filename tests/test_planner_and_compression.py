@@ -121,15 +121,15 @@ async def test_pipeline_passes_risk_plan_and_charges_group_budget(
         stats: RunStats, review_plan: str,
     ) -> tuple[list[Any], RunStats]:
         assert review_plan == "Summary: inspect boundary"
-        assert stats.total_tokens == 40 and stats.llm_calls == 1
-        assert settings.max_tokens_budget == 200000
+        assert stats.total_tokens == 0 and stats.llm_calls == 0
+        assert settings.max_tokens_budget == 199960
         stats.input_tokens += 20
         stats.llm_calls += 1
         return [], stats
 
     monkeypatch.setattr(pipeline, "review_file_group", review)
     report = await pipeline.review_local(
-        "ignored", llm=llm, settings=Settings(enable_static_scan=False, enable_critic=False)
+        "ignored", llm=llm, settings=Settings(enable_static_scan=False, enable_critic=False, max_review_passes=1)
     )
     assert report.stats.total_tokens == 60 and report.stats.llm_calls == 2
     assert not report.stats.errors
@@ -598,3 +598,28 @@ async def test_real_git_pipeline_metadata_plan_to_all_four_reviewers(tmp_path: P
     assert all(
         "Project convention" in request["messages"][1]["content"] for request in llm.requests[1:]
     )
+
+
+
+async def test_compression_events_link_the_actual_summary_request(tmp_path: Path) -> None:
+    from review_agent.models import ReviewReport
+    from review_agent.tracing.client import ObservedClient
+    from review_agent.tracing.recorder import read_events
+    from review_agent.tracing.run import record_run
+    original = history()
+    report = ReviewReport()
+    settings = Settings(context_window=12000,trace_dir=tmp_path)
+    with record_run(settings,report):
+        await compress_history(ObservedClient(FakeLLM(response("summary"))),original,[],settings,RunStats())
+    events, _ = read_events(Path(report.stats.trace_path)/"events.jsonl")
+    start = next(e for e in events if e.type == "compression.started")
+    request = next(e for e in events if e.type == "llm.request")
+    assert request.parent_event_id == start.event_id
+
+
+@pytest.mark.parametrize("content,finish", [("", "stop"),("too long"*1000,"stop"),("unfinished","length")])
+async def test_invalid_compression_keeps_history_and_signals_safe_finish(content: str, finish: str) -> None:
+    original, stats = history(), RunStats()
+    llm = FakeLLM(LLMResponse(content=content,input_tokens=10,output_tokens=5,finish_reason=finish))
+    compact = await compress_history(llm,original,[],Settings(context_window=12000),stats)
+    assert compact == original and stats.loop_stop_reason == "compression_limit"

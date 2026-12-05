@@ -202,3 +202,25 @@ V2 在这 7 题上的召回未增加，F1 下降，Token 增加约 **35.3%**；�
    ```
 
 </details>
+
+
+## ADR 0004：分遍审查、搜索与过程记录
+
+已实现[ADR 0004](docs/adr/0004-review-passes-search-tracing.md)：默认最多两遍审查，每遍独立对话、增量Critic及去重；下一遍移除旧计划，携带已保留问题查漏。正常结束且有新增才继续；Grace限额收尾、失败或无新增不会自动追加一遍。计划、所有遍数、复查、压缩和重试共用原预算。
+
+`code_search`默认`mode="literal"`，可显式选`mode="regex"`（Git ERE）；非法表达式返回修正提示，不伪装成零匹配，工作区与提交对象使用同一语法和安全路径护栏。
+
+```powershell
+# 最多两遍，每遍12次探索；CLI会显示过程记录目录
+uv run review-agent local --repo D:/path/to/repo --base HEAD --max-review-passes 2 --max-rounds 12 --trace-dir .review-agent/runs
+# 用单遍做可比实验，或关闭本地记录
+uv run review-agent local --repo D:/path/to/repo --base HEAD --max-review-passes 1 --no-trace
+```
+
+每次运行默认在`.review-agent/runs/<run_id>/`写入`manifest.json`（去密钥配置、代码/提示词与样本指纹）、`events.jsonl`和`report.json`。
+事件包含运行/组/遍次/请求关联、实际消息与工具结果、网关重试、压缩、评论提交/定位/过滤/去重、停止原因与用量，可作为后续可视化的输入；当前不包含UI。
+记录逐条flush并统一脱敏；超长事件显式标记截断、原大小和hash，读取器可保留中断文件的完整前缀。记录器失败会显示警告和`trace_status=failed`；它不应中断审查或增加模型调用。
+默认和配置的私有记录目录从Agent探索中排除；本地trace含源码与审查内容，Git忽略且不会自动发布。
+
+运行参数在`review_agent.example.toml`中：`max_review_passes`、`trace_enabled`、`trace_dir`和`trace_max_event_bytes`；提示词资源拆分属于[ADR 0005](docs/adr/0005-prompt-resource-management.md)，尚未实施。
+**本次完成的是工程能力，未重新调用真实模型测试效果；上面的V2历史成绩不变。**

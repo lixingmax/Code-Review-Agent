@@ -458,3 +458,45 @@ async def test_timeout_is_a_tool_error(
     monkeypatch.setattr(subprocess, "run", timeout)
     result = await registry.execute("file_read", {"path": "app.py"})
     assert "TimeoutExpired" in json.loads(result)["error"]
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_explicit_ere_search_and_literal_compatibility(history: tuple[Path, str, str], workspace: bool) -> None:
+    root, old, new = history
+    repo = GitRepo(root, old, None if workspace else new)
+    assert repo.code_search(r"def greet\(.*\)", mode="literal") == []
+    assert repo.code_search(r"def greet\(.*\)", mode="regex")[0]["path"] == "app.py"
+    assert repo.code_search("SECRET_SENTINEL", mode="regex") == []
+    assert repo.code_search("'old'", side="old", mode="regex")[0]["path"] == "app.py"
+    with pytest.raises(ValueError, match="mode=literal"):
+        repo.code_search("[", mode="regex")
+    assert repo.code_search("no_match_at_all", mode="regex") == []
+    with pytest.raises(PermissionError):
+        repo.code_search(".", path_prefix=".env", mode="regex")
+
+
+async def test_regex_errors_are_structured_and_not_empty_matches(history: tuple[Path, str, str]) -> None:
+    registry, _ = _builtins(history)
+    result = json.loads(await registry.execute("code_search", {"query": "[", "mode": "regex"}))
+    assert result["category"] == "invalid_regex" and "mode=literal" in result["error"]
+
+
+
+def test_worktree_regex_batches_and_private_records_are_inaccessible(history: tuple[Path,str,str], monkeypatch: pytest.MonkeyPatch) -> None:
+    root, old, _ = history
+    for index in range(60): _write(root,f"batch/f{index}.py","plain content")
+    _write(root,".review-agent/runs/events.jsonl","PRIVATE_SENTINEL")
+    from review_agent.config import Settings
+    from review_agent.pipeline import _prepare
+    _write(root,"private-records/events.jsonl","PRIVATE_SENTINEL")
+    repo, *_ = _prepare(root,old,None,Settings(trace_dir=root/"private-records"))
+    original = repo._run
+    greps = []
+    def run(args: Any, **kwargs: Any) -> str:
+        if args[0] == "grep" and "--no-index" in args: greps.append(args)
+        return original(args,**kwargs)
+    monkeypatch.setattr(repo,"_run",run)
+    assert repo.code_search("PRIVATE_SENTINEL",mode="regex") == []
+    assert len(greps) < 10 and any(len(args)>20 for args in greps)
+    with pytest.raises(PermissionError): repo.file_read(".review-agent/runs/events.jsonl")
+    with pytest.raises(PermissionError): repo.file_read("private-records/events.jsonl")

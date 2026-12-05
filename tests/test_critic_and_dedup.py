@@ -377,7 +377,7 @@ def critic_result() -> LLMResponse:
 
 async def test_pipeline_critic_then_dedup_and_disabled_baseline(repo: Path) -> None:
     llm = FakeLLM(reviewer_result(), critic_result())
-    report = await pipeline.review_local(repo, llm=llm, settings=Settings(enable_static_scan=False))
+    report = await pipeline.review_local(repo, llm=llm, settings=Settings(enable_static_scan=False, max_review_passes=1))
     assert [item.id for item in report.comments] == ["bug"]
     assert [item.comment.id for item in report.dropped_comments] == ["null", "style"]
     assert report.comments[0].start_line == 4 and report.stats.critic_filtered == 2
@@ -387,7 +387,7 @@ async def test_pipeline_critic_then_dedup_and_disabled_baseline(repo: Path) -> N
     assert not llm.closed  # Caller-owned clients remain caller-owned.
     llm = FakeLLM(reviewer_result())
     baseline = await pipeline.review_local(
-        repo, llm=llm, settings=Settings(enable_static_scan=False, enable_critic=False)
+        repo, llm=llm, settings=Settings(enable_static_scan=False, enable_critic=False, max_review_passes=1)
     )
     assert len(llm.requests) == 1 and not baseline.dropped_comments
     assert [item.id for item in baseline.comments] == ["null"]
@@ -398,7 +398,7 @@ def test_local_cli_displays_critic_audit_and_exports_json(
 ) -> None:
     llm = FakeLLM(reviewer_result(), critic_result())
     monkeypatch.setattr(pipeline, "create_llm_gateway", lambda settings: llm)
-    monkeypatch.setattr(cli, "load_config", lambda: Settings(enable_static_scan=False))
+    monkeypatch.setattr(cli, "load_config", lambda: Settings(enable_static_scan=False, max_review_passes=1))
     output = repo / "report.json"
     result = CliRunner().invoke(cli.app, ["local", "--repo", str(repo), "--json-out", str(output)])
     assert result.exit_code == 0, result.output
@@ -414,7 +414,7 @@ def test_cli_no_critic_disables_only_verification(
 ) -> None:
     llm = FakeLLM(reviewer_result())
     monkeypatch.setattr(pipeline, "create_llm_gateway", lambda settings: llm)
-    monkeypatch.setattr(cli, "load_config", lambda: Settings(enable_static_scan=False))
+    monkeypatch.setattr(cli, "load_config", lambda: Settings(enable_static_scan=False, max_review_passes=1))
     result = CliRunner().invoke(cli.app, ["local", "--repo", str(repo), "--no-critic"])
     assert result.exit_code == 0 and len(llm.requests) == 1
     assert "Critic filtered: 0" in result.output

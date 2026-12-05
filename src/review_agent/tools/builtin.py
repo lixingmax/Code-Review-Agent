@@ -7,8 +7,9 @@ from typing import Annotated, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from review_agent.models import CandidateComment, FileDiff, RepoPath
-from review_agent.tools.git_ops import GitRepo, Side
+from review_agent.tools.git_ops import GitRepo, SearchMode, Side
 from review_agent.tools.registry import ToolRegistry, bounded_text
+from review_agent.tracing.context import emit
 
 
 class _Args(BaseModel):
@@ -29,6 +30,7 @@ class _ReadArgs(_Args):
 
 
 class _SearchArgs(_Args):
+    mode: SearchMode = "literal"
     query: str = Field(min_length=1, max_length=2000)
     path_prefix: RepoPath | None = None
     side: Side = "new"
@@ -70,7 +72,8 @@ def register_builtin_tools(
         return repo.file_read(args.path, args.start_line, args.end_line, args.side)
 
     def search(args: _SearchArgs) -> list[dict[str, str | int]]:
-        return repo.code_search(args.query, args.path_prefix, args.side)
+        return (repo.code_search(args.query, args.path_prefix, args.side, args.mode)
+                if args.mode != "literal" else repo.code_search(args.query, args.path_prefix, args.side))
 
     def find(args: _FindArgs) -> list[str]:
         return repo.file_find(args.pattern, args.side)
@@ -89,6 +92,8 @@ def register_builtin_tools(
         for comment in args.comments:
             repo.check_path(comment.path)
         collector.comments.extend(comment.model_copy(deep=True) for comment in args.comments)
+        for comment in args.comments:
+            emit("finding.submitted", finding=comment.model_dump(), finding_id=comment.id)
         return {"accepted": len(args.comments)}
 
     def done(args: _DoneArgs) -> dict[str, bool]:
@@ -104,7 +109,7 @@ def register_builtin_tools(
         ),
         (
             "code_search",
-            "Find a literal in safe old/new source, at most 50 matches.",
+            "Search safe old/new source, at most 50 matches. mode=literal (default) matches plain text; mode=regex uses Git ERE, e.g. class .*Vertex. Invalid regex needs correction or mode=literal.",
             _SearchArgs,
             search,
         ),

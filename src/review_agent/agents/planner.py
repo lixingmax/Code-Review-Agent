@@ -8,6 +8,7 @@ from review_agent.agents.reviewer import format_review_files
 from review_agent.config import Settings
 from review_agent.llm import LLMClient, estimate_tokens
 from review_agent.models import FileDiff, RunStats
+from review_agent.tracing.context import emit, scope
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,9 @@ async def plan_review_risks(
     """Spend a bounded fraction of this group's budget on optional review guidance."""
     changes = [file.insertions + file.deletions for file in group_files]
     if not (any(size >= 50 for size in changes) or (len(changes) >= 2 and sum(changes) >= 100)):
+        emit("plan.skipped", reason="below_threshold")
         return ""
+    event = emit("plan.started", paths=[f.path for f in group_files])
     messages = [
         {
             "role": "system",
@@ -43,14 +46,19 @@ async def plan_review_risks(
     limit = min(1024, settings.max_completion_tokens, settings.context_window - estimate,
                 remaining // (5 * attempts) - estimate)
     if limit < 128:
+        emit("plan.skipped", reason="insufficient_budget_or_context")
         logger.info("PLAN_TASK skipped: insufficient budget or context")
         return ""
     try:
-        response = await llm.complete(messages, [], max_output_tokens=limit)
+        with scope(parent_event_id=event):
+            response = await llm.complete(messages, [], max_output_tokens=limit)
         record_usage(stats, response, estimate)
-        return response.content.strip()[:4096]
+        plan = response.content.strip()[:4096]
+        emit("plan.result", plan=plan, truncated=len(response.content.strip()) > 4096)
+        return plan
     except Exception as exc:  # noqa: BLE001 -- optional planning must fail open.
         record_usage(stats, exc, estimate)
+        emit("plan.failed", reason=type(exc).__name__)
         logger.warning("PLAN_TASK failed; continuing review: %s", type(exc).__name__)
         return ""
 

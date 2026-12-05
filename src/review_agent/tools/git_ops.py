@@ -15,8 +15,14 @@ from review_agent.models import RepoPath
 from review_agent.tools.registry import bounded_text
 
 Side = Literal["old", "new"]
+SearchMode = Literal["literal", "regex"]
+
+
+class SearchError(ValueError):
+    category = "invalid_regex"
+
 _PATH = TypeAdapter(RepoPath)
-_PRUNE = {".git", ".venv", "node_modules", "__pycache__"}
+_PRUNE = {".git", ".venv", "node_modules", "__pycache__", ".review-agent"}
 _PIN_ARGS = ["show", "--no-patch", "--no-show-signature", "--format=%H"]
 _GREP_ARGS = [
     "grep",
@@ -103,6 +109,8 @@ class GitRepo:
         normalized = PurePosixPath(normalized).as_posix()
         if any(p.rstrip(" .").casefold() == ".git" for p in normalized.split("/")):
             raise PermissionError("Git metadata is not accessible")
+        if ".review-agent" in {part.casefold() for part in normalized.split("/")}:
+            raise PermissionError("private process records are not accessible")
         if _sensitive(normalized):
             raise PermissionError("sensitive paths are not accessible")
         return normalized
@@ -222,11 +230,24 @@ class GitRepo:
         query: str,
         path_prefix: str | None = None,
         side: Side = "new",
+        mode: SearchMode = "literal",
     ) -> list[dict[str, str | int]]:
         if not query or len(query) > 2000 or "\0" in query or "\n" in query or "\r" in query:
-            raise ValueError("query must be a non-empty single-line literal")
+            raise ValueError("query must be non-empty single-line text")
+        if mode not in {"literal", "regex"}:
+            raise ValueError("mode must be literal or regex")
         prefix = self.check_path(path_prefix) if path_prefix is not None else None
         deadline = time.monotonic() + 10
+        if mode == "regex":
+            try:
+                self._run(["grep", "-E", "-e", query, self._ref(side), "--",
+                           ":(literal)__review_agent_validate_regex__"],
+                          no_match_ok=True, timeout=_remaining(deadline))
+            except RuntimeError as exc:
+                if not any(word in str(exc).lower() for word in ("invalid", "unmatched", "regular expression", "repetition")):
+                    raise
+                raise SearchError("Invalid Git ERE expression or unsupported regex; "
+                                  "check unmatched brackets/grouping or repetition, or use mode=literal.") from None
         paths = [
             p
             for p in self._paths(side, deadline)
@@ -234,9 +255,9 @@ class GitRepo:
         ]
         matches: list[dict[str, str | int]] = []
         local = self.head_ref is None and side == "new"
-        for batch in [[path] for path in paths] if local else _batches(paths):
+        for batch in [[path] for path in paths] if local and mode == "literal" else _batches(paths):
             _remaining(deadline)
-            if local:
+            if local and mode == "literal":
                 path = batch[0]
                 try:
                     content = self._read(path, side)
@@ -248,17 +269,27 @@ class GitRepo:
                     if query in text
                 ]
             else:
-                args = [*_GREP_ARGS, "-e", query, self._ref(side), "--"]
-                output = self._run(
-                    args + [f":(literal){path}" for path in batch],
-                    no_match_ok=True,
-                    timeout=_remaining(deadline),
-                )
+                args = ["-E" if arg == "-F" and mode == "regex" else arg for arg in _GREP_ARGS]
+                if local:
+                    # Resolve and validate each candidate before --no-index reads it.
+                    for path in batch:
+                        self._workspace_path(path)
+                    args += ["--no-index", "-e", query, "--", *batch]
+                else:
+                    args += ["-e", query, self._ref(side), "--", *[f":(literal){p}" for p in batch]]
+                try:
+                    output = self._run(args, no_match_ok=True, timeout=_remaining(deadline))
+                except RuntimeError as exc:
+                    if mode == "regex" and any(word in str(exc).lower() for word in
+                                               ("invalid", "unmatched", "regular expression")):
+                        raise SearchError("Invalid Git ERE expression; correct grouping/escaping "
+                                          "or use mode=literal.") from None
+                    raise
                 rows = []
                 for line in output.split("\n"):
                     if line:
                         name, number, text = line.split("\0", 2)
-                        path = name.removeprefix(self._ref(side) + ":")
+                        path = name if local else name.removeprefix(self._ref(side) + ":")
                         if path in batch:
                             rows.append((path, int(number), text))
             _remaining(deadline)

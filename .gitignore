@@ -27,3 +27,6 @@ dist/
 
 # 本地 VS Code 配置
 /.vscode/
+
+# Private process records
+.review-agent/

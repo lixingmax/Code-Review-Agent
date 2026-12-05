@@ -59,6 +59,9 @@ def local(
     max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=1)] = None,
     max_rounds: Annotated[int | None, typer.Option("--max-rounds", min=1)] = None,
     no_critic: Annotated[bool, typer.Option("--no-critic")] = False,
+    max_review_passes: Annotated[int | None, typer.Option("--max-review-passes", min=1)] = None,
+    trace_dir: Annotated[Path | None, typer.Option("--trace-dir")] = None,
+    no_trace: Annotated[bool, typer.Option("--no-trace")] = False,
 ) -> None:
     """Review tracked workspace changes, or compare base...head commits."""
     try:
@@ -69,6 +72,12 @@ def local(
             settings.max_rounds = max_rounds
         if no_critic:
             settings.enable_critic = False
+        if max_review_passes is not None:
+            settings.max_review_passes = max_review_passes
+        if trace_dir is not None:
+            settings.trace_dir = trace_dir
+        if no_trace:
+            settings.trace_enabled = False
         report = asyncio.run(review_local(repo, base, head, settings=settings))
         table = Table("Severity", "File / new lines", "Finding")
         for comment in report.comments:
@@ -85,6 +94,7 @@ def local(
             f"Tokens: {report.stats.total_tokens} | Model calls: {report.stats.llm_calls} | "
             f"Seconds: {report.stats.duration_seconds:.2f}"
         )
+        console.print(Text(f"Trace: {report.stats.trace_status}" + (f" | {report.stats.trace_path}" if report.stats.trace_path else "")))
         for skipped in report.skipped_files:
             console.print(Text(f"Skipped {skipped.path}: {skipped.reason}"))
         for dropped in report.dropped_comments:

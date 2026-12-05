@@ -2,6 +2,10 @@
 # Put credentials in .env rather than this file.
 max_tokens_budget = 200000
 max_rounds = 12
+max_review_passes = 2
+trace_enabled = true
+trace_dir = ".review-agent/runs"
+trace_max_event_bytes = 262144
 context_window = 128000
 max_completion_tokens = 8192
 max_concurrency = 4

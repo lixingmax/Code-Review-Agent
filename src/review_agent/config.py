@@ -97,6 +97,10 @@ class Settings(BaseSettings):
         default=None, validation_alias=AliasChoices("GITHUB_TOKEN", "github_token"), repr=False
     )
     max_tokens_budget: PositiveInt = 200_000
+    max_review_passes: PositiveInt = 2
+    trace_enabled: bool = True
+    trace_dir: Path = Path(".review-agent/runs")
+    trace_max_event_bytes: int = Field(default=262144, ge=2048)
     max_rounds: PositiveInt = 12
     context_window: PositiveInt = 128_000
     max_completion_tokens: PositiveInt = 8192
