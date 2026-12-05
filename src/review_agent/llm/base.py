@@ -19,4 +19,5 @@ class LLMClient(Protocol):
         *,
         max_output_tokens: int,
         model: str | None = None,
+        tool_choice: str | None = None,
     ) -> LLMResponse: ...

@@ -12,7 +12,12 @@ import pytest
 from pydantic import BaseModel
 
 from review_agent import pipeline
-from review_agent.agents.loop import compress_history, review_context, run_agent_loop
+from review_agent.agents.loop import (
+    _compact_correction,
+    compress_history,
+    review_context,
+    run_agent_loop,
+)
 from review_agent.agents.planner import plan_groups
 from review_agent.config import Settings
 from review_agent.diff.parser import parse_diff
@@ -27,7 +32,9 @@ class FakeLLM:
         self.results = list(results)
         self.requests: list[dict[str, Any]] = []
 
-    async def complete(self, messages: Any, tools: Any, *, max_output_tokens: int) -> LLMResponse:
+    async def complete(
+        self, messages: Any, tools: Any, *, max_output_tokens: int, tool_choice: str | None = None
+    ) -> LLMResponse:
         self.requests.append(
             deepcopy({"messages": messages, "tools": tools, "limit": max_output_tokens})
         )
@@ -159,6 +166,47 @@ async def test_below_threshold_does_not_summarize(window: int) -> None:
         == original
     )
     assert not llm.requests
+
+
+async def test_remaining_group_budget_triggers_early_compression() -> None:
+    original = history()
+    settings = Settings(context_window=64000, max_tokens_budget=32000)
+    stats = RunStats(input_tokens=2000)
+    llm = FakeLLM(response("f0.py: verified evidence; preserve return value.name"))
+    llm.max_attempts = 3
+    assert estimate_tokens({"messages": original, "tools": []}) < settings.context_window * 0.7
+    assert estimate_tokens({"messages": original, "tools": []}) > (32000 - 2000) * 0.35
+    compact = await compress_history(llm, original, [], settings, stats, frozen=original[:2])
+    assert len(llm.requests) == 1 and stats.total_tokens == 2040
+    assert compact[:1] == original[:1] and compact[2:] == original[-4:]
+    assert estimate_tokens(compact) < estimate_tokens(original)
+
+
+async def test_compact_correction_keeps_previously_compressed_evidence() -> None:
+    original = history()
+    frozen = deepcopy(original[:2])
+    llm = FakeLLM(response("UNIQUE_CROSS_FILE_BUG_EVIDENCE: caller passes None"))
+    compressed = await compress_history(
+        llm, original, [], Settings(context_window=12000), RunStats(), frozen=frozen
+    )
+    compressed.extend([{"role": "assistant", "content": "I still want to explore"}])
+    correction = _compact_correction(compressed, frozen, [], ceiling=4000)
+    assert correction[:2] == frozen
+    assert "UNIQUE_CROSS_FILE_BUG_EVIDENCE" in json.dumps(correction)
+    assert estimate_tokens({"messages": correction, "tools": []}) <= 4000
+
+
+@pytest.mark.parametrize("budget", [0, 1, 2, 100, 160000])
+def test_weighted_group_budgets_never_exceed_total_and_protect_floor(budget: int) -> None:
+    changed = files(3)
+    for file, tokens in zip(changed, [200, 1000, 5000], strict=True):
+        file.raw_patch = _token_text(tokens)
+    allowances = pipeline._group_budgets([[file] for file in changed], budget)
+    assert sum(allowances) == budget
+    assert min(allowances) >= min(4096, budget // 6)
+    if budget == 160000:
+        assert allowances[0] < allowances[1] < allowances[2]
+    assert pipeline._group_budgets([], budget) == []
 
 
 async def test_summary_failure_preserves_history_and_charges_usage() -> None:

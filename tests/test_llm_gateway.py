@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
-from openai import APIConnectionError, APIStatusError
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from review_agent.config import Settings, load_config
 from review_agent.llm import (
@@ -246,11 +246,13 @@ async def test_cancelled_requests_still_consume_reservation() -> None:
     assert client.usage.input_tokens + client.usage.output_tokens == RESERVATION
 
 
-def sdk_returning(value: Any) -> tuple[Any, list[dict[str, Any]]]:
+def sdk_returning(*values: Any) -> tuple[Any, list[dict[str, Any]]]:
     calls: list[dict[str, Any]] = []
+    queued = list(values)
 
     async def create(**kwargs: Any) -> Any:
         calls.append(kwargs)
+        value = queued.pop(0)
         if isinstance(value, Exception):
             raise value
         return value
@@ -339,3 +341,93 @@ def test_provider_defaults_and_env_loading(monkeypatch: pytest.MonkeyPatch) -> N
     assert load_config().llm_provider == "openai_compat"
     monkeypatch.setenv("LLM_PROVIDER", "custom")
     assert load_config().llm_provider == "custom"
+
+
+async def test_required_choice_falls_back_once_and_accounts_both_calls() -> None:
+    error = APIStatusError(
+        "secret-key",
+        response=httpx.Response(400, request=httpx.Request("POST", "https://offline.invalid")),
+        body={"error": {"param": "tool_choice", "message": "required is not supported"}},
+    )
+    raw = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[]))],
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+    )
+    sdk, calls = sdk_returning(error, raw)
+    provider = OpenAICompatAdapter(Settings(), sdk=sdk)
+    client = LLMGateway(Settings(llm_model="fake"), provider=provider, sleep=no_sleep)
+    response = await client.complete(
+        MESSAGES, [{"type": "function"}], max_output_tokens=100, tool_choice="required"
+    )
+    assert calls[0]["tool_choice"] == "required" and "tool_choice" not in calls[1]
+    assert response.attempts == 2 and response.estimated_usage
+    assert client.usage.llm_calls == 2
+    assert (
+        client.usage.input_tokens + client.usage.output_tokens
+        == response.input_tokens + response.output_tokens
+    )
+
+
+async def test_fallback_keeps_budget_guard_and_cannot_repeat() -> None:
+    unsupported = ProviderError("secret", transient=False, category="tool_choice_unsupported")
+    provider = FakeProvider(unsupported, unsupported)
+    client = gateway(provider)
+    with pytest.raises(LLMRequestError) as failure:
+        await client.complete(MESSAGES, [], max_output_tokens=100, tool_choice="required")
+    assert len(provider.requests) == 2
+    assert [r.tool_choice for r in provider.requests] == ["required", None]
+    assert failure.value.category == "tool_choice_unsupported"
+    assert "secret" not in str(failure.value)
+    provider = FakeProvider(unsupported, LLMResponse())
+    client = gateway(provider, max_tokens_budget=RESERVATION)
+    with pytest.raises(LLMRequestError) as failure:
+        await client.complete(MESSAGES, [], max_output_tokens=100, tool_choice="required")
+    assert failure.value.category == "budget_exceeded" and len(provider.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "status,category",
+    [(400, "api_error"), (401, "api_error"), (429, "rate_limit"), (503, "api_error")],
+)
+async def test_status_categories_do_not_leak_or_downgrade_unrelated_errors(
+    status: int, category: str
+) -> None:
+    error = APIStatusError(
+        "secret",
+        response=httpx.Response(status, request=httpx.Request("POST", "https://offline.invalid")),
+        body={"message": "secret"},
+    )
+    sdk, calls = sdk_returning(error)
+    with pytest.raises(ProviderError) as failure:
+        await OpenAICompatAdapter(Settings(), sdk=sdk).invoke(
+            LLMRequest(MESSAGES, [], "fake", 10, tool_choice="required")
+        )
+    assert failure.value.category == category and len(calls) == 1
+    assert "secret" not in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    "error,category",
+    [
+        (TimeoutError("private"), "timeout"),
+        (APITimeoutError(request=httpx.Request("POST", "https://offline.invalid")), "timeout"),
+        (
+            APIConnectionError(request=httpx.Request("POST", "https://offline.invalid")),
+            "connection_error",
+        ),
+    ],
+)
+async def test_transport_error_categories(error: Exception, category: str) -> None:
+    sdk, _ = sdk_returning(error)
+    with pytest.raises(ProviderError) as failure:
+        await OpenAICompatAdapter(Settings(), sdk=sdk).invoke(LLMRequest(MESSAGES, [], "fake", 10))
+    assert failure.value.category == category
+
+
+async def test_gateway_closed_and_budget_errors_have_safe_categories() -> None:
+    client = gateway(FakeProvider())
+    await client.aclose()
+    with pytest.raises(LLMRequestError) as failure:
+        await client.complete(MESSAGES, [], max_output_tokens=10)
+    assert failure.value.category == "gateway_closed"
+    assert ProviderError("private", transient=False, category="private-key").category == "api_error"

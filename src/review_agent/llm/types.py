@@ -11,6 +11,22 @@ from typing import Any
 from uuid import uuid4
 
 Messages = list[dict[str, Any]]
+_CATEGORIES = frozenset(
+    {
+        "budget_exceeded",
+        "rate_limit",
+        "timeout",
+        "connection_error",
+        "api_error",
+        "gateway_closed",
+        "tool_choice_unsupported",
+    }
+)
+
+
+def safe_category(category: str) -> str:
+    """Only fixed public labels may enter logs; never SDK messages or bodies."""
+    return category if category in _CATEGORIES else "api_error"
 
 
 @lru_cache(maxsize=1)
@@ -94,20 +110,29 @@ class LLMRequest:
     tools: list[dict[str, Any]]
     model: str
     max_output_tokens: int
+    tool_choice: str | None = None
 
 
 class LLMRequestError(RuntimeError):
     def __init__(
-        self, message: str, attempts: int, input_tokens: int = 0, output_tokens: int = 0
+        self,
+        message: str,
+        attempts: int,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        *,
+        category: str = "api_error",
     ) -> None:
         super().__init__(message)
         self.attempts = attempts
         self.input_tokens, self.output_tokens = input_tokens, output_tokens
+        self.category = safe_category(category)
 
 
 class ProviderError(RuntimeError):
     """Sanitized single-attempt failure; only transient errors may be retried."""
 
-    def __init__(self, message: str, *, transient: bool) -> None:
+    def __init__(self, message: str, *, transient: bool, category: str = "api_error") -> None:
         super().__init__(message)
         self.transient = transient
+        self.category = safe_category(category)
