@@ -45,31 +45,37 @@ class LLMGateway:
         *,
         max_output_tokens: int,
         model: str | None = None,
+        tool_choice: str | None = None,
     ) -> LLMResponse:
         if max_output_tokens < 1:
             raise ValueError("max_output_tokens must be positive")
         selected = self.model if model is None else model.strip()
         if not selected:
             raise ValueError("model must not be blank")
-        request = LLMRequest(messages, tools, selected, max_output_tokens)
+        request = LLMRequest(messages, tools, selected, max_output_tokens, tool_choice)
         # Keep preflight and accounting atomic even if callers share this gateway.
         async with self._lock:
             if self._closed:
-                raise LLMRequestError("Model gateway is closed.", attempts=0)
+                raise LLMRequestError(
+                    "Model gateway is closed.", attempts=0, category="gateway_closed"
+                )
             return await self._complete(request)
 
     async def _complete(self, request: LLMRequest) -> LLMResponse:
         estimate = estimate_tokens({"messages": request.messages, "tools": request.tools})
         limit = request.max_output_tokens
         charged_input = charged_output = 0
-        for attempt in range(self.max_attempts):
+        attempt = transient_failures = 0
+        while True:
             if self.usage.input_tokens + self.usage.output_tokens + estimate + limit > self._budget:
                 raise LLMRequestError(
                     "Insufficient budget for another model attempt.",
                     attempt,
                     charged_input,
                     charged_output,
+                    category="budget_exceeded",
                 )
+            attempt += 1
             self.usage.llm_calls += 1
             try:
                 response = await self._provider.invoke(request)
@@ -81,11 +87,23 @@ class LLMGateway:
                 self.usage.output_tokens += limit
                 if isinstance(exc, asyncio.CancelledError):
                     raise
-                if not exc.transient or attempt == self.max_attempts - 1:
+                if (
+                    request.tool_choice == "required"
+                    and not exc.transient
+                    and exc.category == "tool_choice_unsupported"
+                ):
+                    request = replace(request, tool_choice=None)
+                    continue  # At most once; the next request no longer has tool_choice.
+                transient_failures += 1
+                if not exc.transient or transient_failures >= self.max_attempts:
                     raise LLMRequestError(
-                        "Model request failed.", attempt + 1, charged_input, charged_output
+                        "Model request failed.",
+                        attempt,
+                        charged_input,
+                        charged_output,
+                        category=exc.category,
                     ) from None
-                await self._sleep(2**attempt)
+                await self._sleep(2 ** (transient_failures - 1))
                 continue
             final_input = response.input_tokens or estimate
             final_output = response.output_tokens or limit
@@ -93,7 +111,7 @@ class LLMGateway:
             self.usage.output_tokens += final_output
             return replace(
                 response,
-                attempts=attempt + 1,
+                attempts=attempt,
                 input_tokens=charged_input + final_input,
                 output_tokens=charged_output + final_output,
                 estimated_usage=bool(
@@ -103,7 +121,6 @@ class LLMGateway:
                     or not response.output_tokens
                 ),
             )
-        raise AssertionError("unreachable retry state")
 
     async def aclose(self) -> None:
         async with self._lock:
