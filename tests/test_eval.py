@@ -109,8 +109,9 @@ async def test_baseline_one_call_has_only_diff_not_ground_truth(monkeypatch: Any
     gateway.aclose.assert_awaited_once()
 
 
-async def test_failed_runs_are_not_exported_as_empty_success(
-    tmp_path: Path, monkeypatch: Any
+@pytest.mark.parametrize("failed", [False, True])
+async def test_warnings_do_not_fail_export_but_errors_do(
+    tmp_path: Path, monkeypatch: Any, failed: bool
 ) -> None:
     subset = tmp_path / "subset.jsonl"
     subset.write_text("{}", encoding="utf-8", errors="replace")
@@ -127,11 +128,16 @@ async def test_failed_runs_are_not_exported_as_empty_success(
     monkeypatch.setattr(
         runner,
         "review_local",
-        AsyncMock(return_value=ReviewReport(stats=RunStats(errors=["failed"]))),
+        AsyncMock(return_value=ReviewReport(stats=RunStats(
+            warnings=["requests omitted"], errors=["failed"] if failed else []
+        ))),
     )
-    assert await runner.run_cases([{"instance_id": "case"}], args) == 1
-    assert not (args.output / "full/case.json").exists()
-    assert (args.output / "full/case.error.json").exists()
+    case = {"instance_id": "case", "base_commit": "base", "head_commit": "head"}
+    assert await runner.run_cases([case], args) == int(failed)
+    assert (args.output / "full/case.json").exists() == (not failed)
+    assert (args.output / "full/case.error.json").exists() == failed
+    report = runner.read_json(args.output / "full/case.report.json")
+    assert report["stats"]["warnings"] == ["requests omitted"]
 
 
 def metrics() -> dict[str, Any]:

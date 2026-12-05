@@ -98,7 +98,8 @@ class Settings(BaseSettings):
     )
     max_tokens_budget: PositiveInt = 200_000
     max_rounds: PositiveInt = 12
-    context_window: PositiveInt = 64_000
+    context_window: PositiveInt = 128_000
+    max_completion_tokens: PositiveInt = 8192
     max_concurrency: PositiveInt = 4
     enable_static_scan: bool = True
     enable_critic: bool = True

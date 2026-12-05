@@ -98,6 +98,29 @@ class FakeLLM:
         return response
 
 
+async def test_observed_reasoning_output_raises_grace_reserve() -> None:
+    async def run(output: int) -> list[dict[str, Any]]:
+        registry, _, _ = _tools()
+        first = _response(_call("file_read", path="app.py"), input_tokens=100)
+        first.output_tokens = output
+        llm = FakeLLM(first, _response(_call("task_done", summary="done")))
+        stats = await run_agent_loop(
+            llm, registry, _MESSAGES,
+            Settings(max_rounds=6, max_tokens_budget=30000, max_completion_tokens=8192),
+        )
+        assert not stats.errors
+        assert all(request["limit"] <= 8192 for request in llm.requests)
+        return llm.requests
+
+    normal = await run(10)
+    reasoning = await run(12000)
+    assert normal[1]["tool_choice"] is None
+    assert reasoning[1]["tool_choice"] == "required"
+    assert {t["function"]["name"] for t in reasoning[1]["tools"]} == {
+        "submit_comment", "task_done"
+    }
+
+
 class _Read(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str
@@ -591,12 +614,26 @@ async def test_large_tool_output_cannot_prevent_the_final_round() -> None:
     )
 
 
+async def test_excess_tool_calls_warn_without_failing_successful_finish() -> None:
+    registry, collector, reads = _tools()
+    llm = FakeLLM(
+        _response(*[_call("file_read", path="app.py") for _ in range(17)]),
+        _response(_call("task_done", summary="done")),
+    )
+    stats = await run_agent_loop(llm, registry, _MESSAGES, Settings())
+    assert len(reads) == 16 and collector.done
+    assert len(stats.warnings) == 1 and "16 tool calls" in stats.warnings[0]
+    assert not stats.errors
+
+
 @pytest.mark.parametrize("tool_arguments", [False, True])
 async def test_assistant_text_and_tool_arguments_cannot_consume_the_final_round(
     tool_arguments: bool,
 ) -> None:
     registry, collector, _ = _tools()
-    settings = Settings(max_rounds=1)
+    # Isolate context admission; the larger default window also needs a larger budget
+    # to fund both exploration and the separately reserved final input.
+    settings = Settings(max_rounds=1, max_tokens_budget=400000)
     messages = deepcopy(_MESSAGES)
     overhead = estimate_tokens({"messages": messages, "tools": registry.schemas()})
     messages[1]["content"] = _token_text(settings.context_window - overhead - 4500)
@@ -606,9 +643,11 @@ async def test_assistant_text_and_tool_arguments_cannot_consume_the_final_round(
             _call("submit_comment", comments=[{**_comment(), "existing_code": _token_text(12000)}])
         )
     llm = FakeLLM(first, _response(_call("task_done", summary="done")))
-    await run_agent_loop(llm, registry, messages, settings)
+    stats = await run_agent_loop(llm, registry, messages, settings)
     assert len(llm.requests) == 2 and collector.done
     assert not collector.comments
+    assert not stats.errors
+    assert bool(stats.warnings) == tool_arguments
     assert (
         estimate_tokens(
             {"messages": llm.requests[1]["messages"], "tools": llm.requests[1]["tools"]}

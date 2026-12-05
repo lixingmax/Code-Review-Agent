@@ -10,7 +10,7 @@ from pathlib import Path
 from review_agent.agents.critic import review_comments
 from review_agent.agents.dedup import deduplicate
 from review_agent.agents.loop import review_context
-from review_agent.agents.planner import plan_groups
+from review_agent.agents.planner import plan_groups, plan_review_risks
 from review_agent.agents.reviewer import review_file_group
 from review_agent.config import Settings, load_config
 from review_agent.diff.filter import _sensitive, filter_diffs
@@ -190,9 +190,15 @@ async def _run_review(
             try:
                 if gateway is not None and len(groups) > 1:
                     owned = create_llm_gateway(group_settings)
+                group_client = owned if owned is not None else client
+                review_plan = await plan_review_risks(
+                    group_client, group, list(diff_map), group_settings, stats
+                )
                 extra = {"mcp_tools": mcp_tools} if settings.mcp_servers else {}
+                if review_plan:
+                    extra["review_plan"] = review_plan
                 return await review_file_group(
-                    owned if owned is not None else client,
+                    group_client,
                     repo,
                     group,
                     diff_map,
@@ -224,6 +230,7 @@ async def _run_review(
         report.stats.output_tokens += stats.output_tokens
         report.stats.llm_calls += stats.llm_calls
         report.stats.errors.extend(stats.errors)
+        report.stats.warnings.extend(stats.warnings)
         report.stats.group_rounds[f"group-{index}"] = stats.group_rounds.get("group-1", 0)
     report.comments = [resolve_comment(candidate, files) for candidate in candidates]
     if settings.enable_critic:

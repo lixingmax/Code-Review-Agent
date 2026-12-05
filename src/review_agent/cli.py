@@ -93,6 +93,8 @@ def local(
                     f"Critic dropped {dropped.comment.path}: {dropped.reason} — {dropped.reasoning}"
                 )
             )
+        for warning in report.stats.warnings:
+            console.print(Text(f"Warning: {warning}", style="yellow"))
         for error in report.stats.errors:
             console.print(Text(error, style="yellow"))
         if json_out is not None:

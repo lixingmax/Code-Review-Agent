@@ -145,6 +145,7 @@ class RunStats(DataModel):
     group_rounds: dict[str, NonNegativeInt] = Field(default_factory=dict)
     critic_filtered: NonNegativeInt = 0
     errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
     @property
     def total_tokens(self) -> int:

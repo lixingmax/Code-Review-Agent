@@ -18,7 +18,8 @@ from review_agent.agents.loop import (
     review_context,
     run_agent_loop,
 )
-from review_agent.agents.planner import plan_groups
+from review_agent.agents.planner import plan_groups, plan_review_risks
+from review_agent.agents.reviewer import review_file_group
 from review_agent.config import Settings
 from review_agent.diff.parser import parse_diff
 from review_agent.llm import LLMRequestError, LLMResponse, ToolCall, estimate_tokens
@@ -75,6 +76,91 @@ async def test_small_change_skips_planner() -> None:
     groups = await plan_groups(llm, changed, Settings(), stats=RunStats())
     assert groups == [changed] and not llm.requests
     assert await plan_groups(llm, [], Settings(), stats=RunStats()) == []
+
+
+@pytest.mark.parametrize("sizes,expected", [([49], False), ([50], True), ([49, 49], False),
+                                           ([49, 51], True), ([50, 50], True)])
+async def test_risk_plan_thresholds_and_raw_diff(sizes: list[int], expected: bool) -> None:
+    changed, stats = files(len(sizes)), RunStats()
+    for file, size in zip(changed, sizes, strict=True):
+        file.insertions, file.deletions = size, 0
+    llm = FakeLLM(response("Summary: change\n1. [high] inspect callers → code_search old"))
+    plan = await plan_review_risks(llm, changed, ["other.py"], Settings(), stats)
+    assert bool(plan) == expected and stats.llm_calls == int(expected)
+    if expected:
+        request = llm.requests[0]
+        assert not request["tools"]
+        assert changed[0].raw_patch in request["messages"][1]["content"]
+        assert "<review_files>" in request["messages"][1]["content"]
+
+
+async def test_risk_plan_failure_and_low_budget_fail_open() -> None:
+    changed, stats = files(1), RunStats()
+    changed[0].insertions = 50
+    llm = FakeLLM(LLMRequestError("offline", 2, 100, 30))
+    assert await plan_review_risks(llm, changed, [], Settings(), stats) == ""
+    assert stats.total_tokens == 130 and stats.llm_calls == 2 and not stats.errors
+    llm = FakeLLM()
+    assert await plan_review_risks(
+        llm, changed, [], Settings(max_tokens_budget=100), RunStats()
+    ) == ""
+    assert not llm.requests
+
+
+async def test_pipeline_passes_risk_plan_and_charges_group_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    changed = files(1)
+    changed[0].insertions = 50
+    llm = FakeLLM(response("Summary: inspect boundary"))
+    monkeypatch.setattr(pipeline, "_prepare", lambda *args: (object(), changed, changed, [], []))
+    monkeypatch.setattr(pipeline, "_read_rules", lambda repo: "")
+
+    async def review(
+        client: Any, repo: Any, group: Any, diffs: Any, settings: Settings, *,
+        stats: RunStats, review_plan: str,
+    ) -> tuple[list[Any], RunStats]:
+        assert review_plan == "Summary: inspect boundary"
+        assert stats.total_tokens == 40 and stats.llm_calls == 1
+        assert settings.max_tokens_budget == 200000
+        stats.input_tokens += 20
+        stats.llm_calls += 1
+        return [], stats
+
+    monkeypatch.setattr(pipeline, "review_file_group", review)
+    report = await pipeline.review_local(
+        "ignored", llm=llm, settings=Settings(enable_static_scan=False, enable_critic=False)
+    )
+    assert report.stats.total_tokens == 60 and report.stats.llm_calls == 2
+    assert not report.stats.errors
+
+
+async def test_reviewer_receives_multiline_diffs_plan_and_other_paths() -> None:
+    changed = files(2)
+    changed[0].path = 'a"b.py'
+    llm = FakeLLM(LLMResponse(tool_calls=[ToolCall("task_done", '{"summary":"done"}')]))
+    await review_file_group(
+        llm, SimpleNamespace(), changed[:1], {f.path: f for f in changed}, Settings(),
+        review_plan="Summary: verify callers",
+    )
+    prompt = llm.requests[0]["messages"][1]["content"]
+    assert changed[0].raw_patch in prompt and "\\n" not in prompt
+    assert "<review_files>" in prompt and "<other_changed_files>" in prompt
+    assert '"f1.py"' in prompt and "### Review Plan\nSummary: verify callers" in prompt
+    system = llm.requests[0]["messages"][0]["content"]
+    assert "every file" in system and "immediately" in system
+
+
+async def test_structured_compression_retains_more_than_2048_characters() -> None:
+    sections = ["Identified Code Issues", "Tool Call Conclusions", "Completed Tasks",
+                "Pending Tasks", "Current Focus"]
+    summary = "\n".join("### " + name + "\n" + "evidence " * 60 for name in sections)
+    assert 2048 < len(summary) < 4096
+    llm = FakeLLM(response(summary))
+    compact = await compress_history(llm, history(), [], Settings(context_window=12000), RunStats())
+    assert summary in compact[1]["content"]
+    for section in sections:
+        assert "### " + section in llm.requests[0]["messages"][0]["content"]
 
 
 async def test_grouping_uses_only_metadata_covers_missing_and_removes_duplicates() -> None:

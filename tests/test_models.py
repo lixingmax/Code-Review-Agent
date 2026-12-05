@@ -58,7 +58,8 @@ def test_default_settings_need_no_credentials() -> None:
     settings = load_config(env_file=None)
     assert settings.llm_api_key is None
     assert settings.max_tokens_budget == 200_000
-    assert settings.context_window == 64_000
+    assert settings.context_window == 128_000
+    assert settings.max_completion_tokens == 8192
     assert settings.max_rounds == 12
     assert settings.max_concurrency == 4
     assert settings.mcp_servers == {}

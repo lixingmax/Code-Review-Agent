@@ -273,6 +273,8 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
                 if args.mode == "baseline"
                 else review_local(repo, case["base_commit"], case["head_commit"], settings=settings)
             )
+            for warning in report.stats.warnings:
+                print("Warning:", case["instance_id"], warning)
             if report.stats.errors:
                 write_json(target.with_suffix(".report.json"), report.model_dump())
                 raise ValueError("Incomplete review: " + "; ".join(report.stats.errors))
