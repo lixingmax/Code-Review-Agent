@@ -17,6 +17,7 @@ from review_agent.diff.filter import _sensitive, filter_diffs
 from review_agent.diff.parser import parse_diff
 from review_agent.diff.resolver import resolve_comment
 from review_agent.llm import LLMClient, create_llm_gateway, estimate_tokens
+from review_agent.mcp.client import MCPToolManager
 from review_agent.models import (
     CandidateComment,
     FileDiff,
@@ -131,91 +132,110 @@ async def review_local(
         assert llm is not None
         client = llm
     try:
-        try:
-            hints = (
-                await asyncio.to_thread(scan_files, files) if settings.enable_static_scan else []
+        async with MCPToolManager(settings.mcp_servers) as mcp_tools:
+            return await _run_review(
+                repo, all_diffs, files, settings, report, client, gateway, mcp_tools
             )
-        except Exception as exc:  # noqa: BLE001 -- optional scanners must not stop review.
-            logger.warning("Static scanning unavailable: %s", type(exc).__name__)
-            hints = []
-        rules = await asyncio.to_thread(_read_rules, repo)
-        groups = await plan_groups(client, files, settings, stats=report.stats)
-        remaining = max(0, settings.max_tokens_budget - report.stats.total_tokens)
-        # Keep a shared reserve for independent verification after all groups finish.
-        review_budget = remaining * 4 // 5 if settings.enable_critic else remaining
-        allowance = review_budget // max(1, len(groups))
-        semaphore = asyncio.Semaphore(settings.max_concurrency)
-        diff_map = {file.path: file for file in all_diffs}
-
-        async def review_group(
-            index: int, group: list[FileDiff]
-        ) -> tuple[list[CandidateComment], RunStats]:
-            stats = RunStats()
-            if allowance < 1:
-                stats.errors.append("Insufficient review budget for this group.")
-                return [], stats
-            group_settings = settings.model_copy(update={"max_tokens_budget": allowance})
-            async with semaphore:
-                # Independent gateways allow actual concurrent LLM calls without multiplying budget.
-                owned = None
-                paths = {file.path for file in group}
-                token = review_context.set(
-                    _prompt_context(
-                        rules,
-                        [hint for hint in hints if hint.path in paths],
-                        settings.context_window,
-                    )
-                )
-                try:
-                    if gateway is not None and len(groups) > 1:
-                        owned = create_llm_gateway(group_settings)
-                    return await review_file_group(
-                        owned if owned is not None else client,
-                        repo,
-                        group,
-                        diff_map,
-                        group_settings,
-                        stats=stats,
-                    )
-                except Exception as exc:
-                    if len(groups) == 1:
-                        raise
-                    logger.warning("Reviewer group %s failed: %s", index, type(exc).__name__)
-                    stats.errors.append(f"Reviewer group {index} failed: {type(exc).__name__}")
-                    return [], stats
-                finally:
-                    review_context.reset(token)
-                    if owned is not None:
-                        try:
-                            await owned.aclose()
-                        except Exception as exc:  # noqa: BLE001 -- preserve other groups on close failure.
-                            stats.errors.append(
-                                f"Reviewer group {index} close failed: {type(exc).__name__}"
-                            )
-
-        results = await asyncio.gather(
-            *(review_group(i, group) for i, group in enumerate(groups, 1))
-        )
-        candidates: list[CandidateComment] = []
-        for index, (comments, stats) in enumerate(results, 1):
-            candidates.extend(comments)
-            report.stats.input_tokens += stats.input_tokens
-            report.stats.output_tokens += stats.output_tokens
-            report.stats.llm_calls += stats.llm_calls
-            report.stats.errors.extend(stats.errors)
-            report.stats.group_rounds[f"group-{index}"] = stats.group_rounds.get("group-1", 0)
-        report.comments = [resolve_comment(candidate, files) for candidate in candidates]
-        if settings.enable_critic:
-            report.comments, report.dropped_comments = await review_comments(
-                client,
-                report.comments,
-                files,
-                settings,
-                stats=report.stats,
-            )
-        report.comments = deduplicate(report.comments)
     finally:
         if gateway is not None:
             await gateway.aclose()
         report.stats.duration_seconds = time.monotonic() - started
+
+
+async def _run_review(
+    repo: GitRepo,
+    all_diffs: list[FileDiff],
+    files: list[FileDiff],
+    settings: Settings,
+    report: ReviewReport,
+    client: LLMClient,
+    gateway: LLMClient | None,
+    mcp_tools: MCPToolManager,
+) -> ReviewReport:
+    """Run the existing pipeline inside the lifetime of optional MCP connections."""
+    try:
+        hints = (
+            await asyncio.to_thread(scan_files, files) if settings.enable_static_scan else []
+        )
+    except Exception as exc:  # noqa: BLE001 -- optional scanners must not stop review.
+        logger.warning("Static scanning unavailable: %s", type(exc).__name__)
+        hints = []
+    rules = await asyncio.to_thread(_read_rules, repo)
+    groups = await plan_groups(client, files, settings, stats=report.stats)
+    remaining = max(0, settings.max_tokens_budget - report.stats.total_tokens)
+    # Keep a shared reserve for independent verification after all groups finish.
+    review_budget = remaining * 4 // 5 if settings.enable_critic else remaining
+    allowance = review_budget // max(1, len(groups))
+    semaphore = asyncio.Semaphore(settings.max_concurrency)
+    diff_map = {file.path: file for file in all_diffs}
+
+    async def review_group(
+        index: int, group: list[FileDiff]
+    ) -> tuple[list[CandidateComment], RunStats]:
+        stats = RunStats()
+        if allowance < 1:
+            stats.errors.append("Insufficient review budget for this group.")
+            return [], stats
+        group_settings = settings.model_copy(update={"max_tokens_budget": allowance})
+        async with semaphore:
+            # Independent gateways allow actual concurrent LLM calls without multiplying budget.
+            owned = None
+            paths = {file.path for file in group}
+            token = review_context.set(
+                _prompt_context(
+                    rules,
+                    [hint for hint in hints if hint.path in paths],
+                    settings.context_window,
+                )
+            )
+            try:
+                if gateway is not None and len(groups) > 1:
+                    owned = create_llm_gateway(group_settings)
+                extra = {"mcp_tools": mcp_tools} if settings.mcp_servers else {}
+                return await review_file_group(
+                    owned if owned is not None else client,
+                    repo,
+                    group,
+                    diff_map,
+                    group_settings,
+                    stats=stats,
+                    **extra,
+                )
+            except Exception as exc:
+                if len(groups) == 1:
+                    raise
+                logger.warning("Reviewer group %s failed: %s", index, type(exc).__name__)
+                stats.errors.append(f"Reviewer group {index} failed: {type(exc).__name__}")
+                return [], stats
+            finally:
+                review_context.reset(token)
+                if owned is not None:
+                    try:
+                        await owned.aclose()
+                    except Exception as exc:  # noqa: BLE001 -- preserve other groups on close failure.
+                        stats.errors.append(
+                            f"Reviewer group {index} close failed: {type(exc).__name__}"
+                        )
+
+    results = await asyncio.gather(
+        *(review_group(i, group) for i, group in enumerate(groups, 1))
+    )
+    candidates: list[CandidateComment] = []
+    for index, (comments, stats) in enumerate(results, 1):
+        candidates.extend(comments)
+        report.stats.input_tokens += stats.input_tokens
+        report.stats.output_tokens += stats.output_tokens
+        report.stats.llm_calls += stats.llm_calls
+        report.stats.errors.extend(stats.errors)
+        report.stats.group_rounds[f"group-{index}"] = stats.group_rounds.get("group-1", 0)
+    report.comments = [resolve_comment(candidate, files) for candidate in candidates]
+    if settings.enable_critic:
+        report.comments, report.dropped_comments = await review_comments(
+            client,
+            report.comments,
+            files,
+            settings,
+            stats=report.stats,
+        )
+    report.comments = deduplicate(report.comments)
     return report

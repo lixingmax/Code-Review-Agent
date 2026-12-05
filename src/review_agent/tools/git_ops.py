@@ -77,6 +77,7 @@ class GitRepo:
         result = subprocess.run(
             [*command, "-C", str(self.root), *args],
             check=False,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
