@@ -12,6 +12,7 @@ import pytest
 from pydantic import BaseModel
 
 from review_agent import pipeline
+from review_agent.agents import planner
 from review_agent.agents.loop import (
     _compact_correction,
     compress_history,
@@ -76,6 +77,13 @@ async def test_small_change_skips_planner() -> None:
     groups = await plan_groups(llm, changed, Settings(), stats=RunStats())
     assert groups == [changed] and not llm.requests
     assert await plan_groups(llm, [], Settings(), stats=RunStats()) == []
+    # Up to 10 files with <= 300 changed lines also bundle into 1 group without LLM grouping.
+    medium = files(8)
+    for file in medium:
+        file.insertions, file.deletions = 20, 15
+    assert sum(f.insertions + f.deletions for f in medium) == 280
+    assert await plan_groups(llm, medium, Settings(), stats=RunStats()) == [medium]
+    assert not llm.requests
 
 
 @pytest.mark.parametrize("sizes,expected", [([49], False), ([50], True), ([49, 49], False),
@@ -170,8 +178,15 @@ async def test_structured_compression_retains_more_than_2048_characters() -> Non
         assert "### " + section in llm.requests[0]["messages"][0]["content"]
 
 
+def large_files(count: int = 4, lines_per_file: int = 100) -> list[Any]:
+    changed = files(count)
+    for file in changed:
+        file.insertions, file.deletions = lines_per_file, 0
+    return changed
+
+
 async def test_grouping_uses_only_metadata_covers_missing_and_removes_duplicates() -> None:
-    llm, changed, stats = FakeLLM(response("[[2,0,2],[0,1]]")), files(), RunStats()
+    llm, changed, stats = FakeLLM(response("[[2,0,2],[0,1]]")), large_files(), RunStats()
     groups = await plan_groups(llm, changed, Settings(), stats=stats)
     assert [[file.path for file in group] for group in groups] == [
         ["f2.py", "f0.py"],
@@ -180,18 +195,19 @@ async def test_grouping_uses_only_metadata_covers_missing_and_removes_duplicates
     ]
     prompt = json.dumps(llm.requests)
     assert "undefined" not in prompt and "old = 1" not in prompt and '"patch"' not in prompt
+    assert "fewest cohesive groups" in llm.requests[0]["messages"][0]["content"]
     assert stats.llm_calls == 1 and stats.total_tokens == 40
 
 
 @pytest.mark.parametrize("value", ["not json", "{}", "[[true]]", "[[-1]]", "[[99]]", '["bad"]'])
 async def test_invalid_plans_fall_back_without_losing_files(value: str) -> None:
-    changed = files()
+    changed = large_files()
     groups = await plan_groups(FakeLLM(response(value)), changed, Settings(), stats=RunStats())
     assert groups == [[file] for file in changed]
 
 
 async def test_planner_failure_is_charged_and_falls_back() -> None:
-    stats, changed = RunStats(), files()
+    stats, changed = RunStats(), large_files()
     llm = FakeLLM(LLMRequestError("offline", 3, 200, 100))
     groups = await plan_groups(llm, changed, Settings(), stats=stats)
     assert groups == [[file] for file in changed] and stats.llm_calls == 3
@@ -199,22 +215,34 @@ async def test_planner_failure_is_charged_and_falls_back() -> None:
 
 
 async def test_planner_budget_and_size_guards() -> None:
-    llm, changed = FakeLLM(), files()
+    llm, changed = FakeLLM(), large_files()
     groups = await plan_groups(llm, changed, Settings(max_tokens_budget=1), stats=RunStats())
     assert len(groups) == 4 and not llm.requests
     changed = files(23)
     llm = FakeLLM(response(json.dumps([list(range(23))])))
     groups = await plan_groups(llm, changed, Settings(), stats=RunStats())
     assert [len(group) for group in groups] == [10, 10, 3]
-    for file in changed:
+    # Oversized groups pack greedily under context_window // 2 instead of exploding to 1-per-group.
+    packed = large_files(5)
+    for file in packed:
         file.raw_patch = _token_text(4000)
     groups = await plan_groups(
-        FakeLLM(response(json.dumps([list(range(23))]))),
-        changed,
+        FakeLLM(response("[[0,1,2,3,4]]")),
+        packed,
         Settings(context_window=20000),
         stats=RunStats(),
     )
-    assert len(groups) == 23
+    assert [len(group) for group in groups] == [2, 2, 1]
+    # Files individually exceeding half the window still isolate safely without dropping.
+    for file in packed:
+        file.raw_patch = _token_text(6000)
+    groups = await plan_groups(
+        FakeLLM(response("[[0,1,2,3,4]]")),
+        packed,
+        Settings(context_window=20000),
+        stats=RunStats(),
+    )
+    assert [len(group) for group in groups] == [1, 1, 1, 1, 1]
 
 
 def history() -> list[dict[str, Any]]:
@@ -291,6 +319,7 @@ async def test_compact_correction_keeps_previously_compressed_evidence() -> None
 async def test_shared_global_budget_and_unlimited_mode_across_groups(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(planner, "_SMALL_BUNDLE_MAX_LINES", 0)
     changed = files(4)
     seen_clients: list[Any] = []
     seen_budgets: list[int] = []
@@ -422,6 +451,7 @@ def test_scanner_failures_are_optional(monkeypatch: pytest.MonkeyPatch, error: E
 async def test_pipeline_concurrency_group_isolation_context_and_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(planner, "_SMALL_BUNDLE_MAX_LINES", 0)
     changed = files()
     llm = FakeLLM(response("[[0],[1],[2],[3]]"))
     active = maximum = 0
@@ -547,6 +577,7 @@ async def test_loop_really_compresses_and_still_reaches_task_done() -> None:
 async def test_owned_group_gateways_are_parallel_closed_and_construction_errors_isolated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(planner, "_SMALL_BUNDLE_MAX_LINES", 0)
     changed = files()
     created: list[Any] = []
     active = maximum = factory_calls = 0
@@ -598,7 +629,10 @@ async def test_owned_group_gateways_are_parallel_closed_and_construction_errors_
     assert sum(client.settings.max_tokens_budget for client in created[1:]) < 200000
 
 
-async def test_real_git_pipeline_metadata_plan_to_all_four_reviewers(tmp_path: Path) -> None:
+async def test_real_git_pipeline_metadata_plan_to_all_four_reviewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(planner, "_SMALL_BUNDLE_MAX_LINES", 0)
     def git(*args: str) -> None:
         subprocess.run(
             [

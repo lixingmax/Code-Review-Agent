@@ -371,7 +371,8 @@ async def test_planner_and_critic_do_not_divide_budget_by_max_attempts() -> None
             for i in range(4)
         )
     )
-    files[0].insertions = 60
+    for file in files:
+        file.insertions = 80
     files[0].new_content = "a=2\n"
     llm = ScriptedLLM(
         LLMResponse(content="Summary: check\n1. [high] f0.py", input_tokens=50, output_tokens=20),

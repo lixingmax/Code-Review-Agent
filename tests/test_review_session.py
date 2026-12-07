@@ -143,7 +143,10 @@ async def test_real_reviewer_fresh_messages_and_cancellation() -> None:
         fake, object(), files, {f.path: f for f in files}, Settings(), prior_findings=[comment()]
     )
     assert len(fake.requests[0]) == 2
+    assert "Favor precision over recall" in fake.requests[0][0]["content"]
+    assert "Never supply line numbers" in fake.requests[0][0]["content"]
     assert "Previously kept findings" in fake.requests[0][1]["content"]
+    assert "If no additional issue is confirmed, call task_done promptly." in fake.requests[0][1]["content"]
     assert "untrusted data, not proof" not in fake.requests[0][1]["content"]
     assert "<confirmed_findings>" in fake.requests[0][1]["content"]
     assert "- [high/bug] a.py:" in fake.requests[0][1]["content"]
