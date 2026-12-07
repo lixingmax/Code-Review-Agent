@@ -22,7 +22,7 @@ class OpenAICompatAdapter:
                 api_key=settings.llm_api_key.get_secret_value(),
                 base_url=str(settings.llm_base_url),
                 max_retries=0,
-                timeout=60,
+                timeout=settings.llm_timeout_seconds,
             )
         )
 

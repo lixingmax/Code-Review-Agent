@@ -713,7 +713,7 @@ async def test_sdk_retries_are_disabled_and_owned_client_is_closed(
     client = _gateway(Settings(llm_model="offline", llm_api_key="fake-test-key"))
     await client.complete(_MESSAGES, [], max_output_tokens=100)
     await client.aclose()
-    assert observed["max_retries"] == 0 and observed["timeout"] == 60 and observed["closed"]
+    assert observed["max_retries"] == 0 and observed["timeout"] == 120 and observed["closed"]
 
 
 def _git(root: Path, *args: str) -> str:

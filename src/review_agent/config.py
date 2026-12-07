@@ -93,6 +93,7 @@ class Settings(BaseSettings):
         default="openai_compat", validation_alias=AliasChoices("LLM_PROVIDER", "llm_provider")
     )
     llm_model: str = Field(default="", validation_alias=AliasChoices("LLM_MODEL", "llm_model"))
+    llm_timeout_seconds: float = Field(default=120.0, gt=0)
     github_token: SecretStr | None = Field(
         default=None, validation_alias=AliasChoices("GITHUB_TOKEN", "github_token"), repr=False
     )
