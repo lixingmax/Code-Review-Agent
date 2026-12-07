@@ -1,0 +1,1 @@
+Final submission correction: your previous response did not successfully finish. Exploration tools are unavailable; do not request searches or file reads again. This is your only correction attempt. Call submit_comment with already-supported findings, or call task_done if there are no supported findings. Do not invent issues.

@@ -257,7 +257,13 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
         "engine_sha256": hashlib.sha256(
             b"".join(
                 p.relative_to(ROOT).as_posix().encode("utf-8") + p.read_bytes()
-                for p in sorted([*(ROOT / "src/review_agent").rglob("*.py"), Path(__file__)])
+                for p in sorted(
+                    [
+                        *(ROOT / "src/review_agent").rglob("*.py"),
+                        *(ROOT / "src/review_agent/prompts").rglob("*.md"),
+                        Path(__file__),
+                    ]
+                )
             )
         ).hexdigest(),
         "subset_sha256": hashlib.sha256(args.subset.read_bytes()).hexdigest(),
