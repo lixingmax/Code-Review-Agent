@@ -98,6 +98,32 @@ class FakeLLM:
         return response
 
 
+async def test_single_aggregate_budget_continues_until_exhausted_then_grace_bypasses() -> None:
+    async def run(output: int) -> list[dict[str, Any]]:
+        registry, _, _ = _tools()
+        first = _response(_call("file_read", path="app.py"), input_tokens=100)
+        first.output_tokens = output
+        llm = FakeLLM(first, _response(_call("task_done", summary="done")))
+        stats = await run_agent_loop(
+            llm,
+            registry,
+            _MESSAGES,
+            Settings(max_rounds=6, max_tokens_budget=30000, max_completion_tokens=8192),
+        )
+        assert not stats.errors
+        assert all(request["limit"] <= 8192 for request in llm.requests)
+        return llm.requests
+
+    within_budget = await run(12000)
+    exhausted = await run(29950)
+    assert within_budget[1]["tool_choice"] is None
+    assert exhausted[1]["tool_choice"] == "required"
+    assert {t["function"]["name"] for t in exhausted[1]["tools"]} == {
+        "submit_comment",
+        "task_done",
+    }
+
+
 class _Read(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str
@@ -187,11 +213,10 @@ async def test_grace_and_compact_low_budget_correction_require_tools() -> None:
     correction = llm.requests[-1]
     assert correction["messages"][:2] == _MESSAGES
     assert not any(m["role"] in {"assistant", "tool"} for m in correction["messages"])
-    remaining = 10000 - 30 - 7010
     assert (
         estimate_tokens({"messages": correction["messages"], "tools": correction["tools"]})
         + correction["limit"]
-        <= remaining
+        <= settings.context_window
     )
     assert "return value.name" in json.dumps(correction["messages"])
     assert estimate_tokens(llm.requests[1]["messages"]) > estimate_tokens(correction["messages"])
@@ -320,7 +345,9 @@ async def test_final_correction_model_failure_is_accounted_and_preserves_finding
 
 
 @pytest.mark.parametrize("exhausted", ["tokens", "context"])
-async def test_final_correction_cannot_exceed_remaining_budget(exhausted: str) -> None:
+async def test_final_correction_bypasses_token_budget_while_respecting_context_window(
+    exhausted: str,
+) -> None:
     registry, _, reads = _tools()
     bad = LLMResponse(
         content="x" * 40000 if exhausted == "context" else "Not finished",
@@ -338,15 +365,8 @@ async def test_final_correction_cannot_exceed_remaining_budget(exhausted: str) -
         context_window=3000 if exhausted == "context" else 64000,
     )
     stats = await run_agent_loop(llm, registry, _MESSAGES, settings)
-    assert len(llm.requests) == (2 if exhausted == "tokens" else 3) and reads == ["ok"]
-    assert stats.total_tokens <= settings.max_tokens_budget
-    if exhausted == "tokens":
-        assert any(
-            "Insufficient token/context budget for final submission correction" in error
-            for error in stats.errors
-        )
-    else:
-        assert not stats.errors  # Bulky failed response no longer blocks compact recovery.
+    assert len(llm.requests) == 3 and reads == ["ok"] and not stats.errors
+    assert stats.loop_stop_reason == "tool_round_limit"
 
 
 @pytest.mark.parametrize("normal", [False, True])
@@ -591,12 +611,26 @@ async def test_large_tool_output_cannot_prevent_the_final_round() -> None:
     )
 
 
+async def test_excess_tool_calls_warn_without_failing_successful_finish() -> None:
+    registry, collector, reads = _tools()
+    llm = FakeLLM(
+        _response(*[_call("file_read", path="app.py") for _ in range(17)]),
+        _response(_call("task_done", summary="done")),
+    )
+    stats = await run_agent_loop(llm, registry, _MESSAGES, Settings())
+    assert len(reads) == 16 and collector.done
+    assert len(stats.warnings) == 1 and "16 tool calls" in stats.warnings[0]
+    assert not stats.errors
+
+
 @pytest.mark.parametrize("tool_arguments", [False, True])
 async def test_assistant_text_and_tool_arguments_cannot_consume_the_final_round(
     tool_arguments: bool,
 ) -> None:
     registry, collector, _ = _tools()
-    settings = Settings(max_rounds=1)
+    # Isolate context admission; the larger default window also needs a larger budget
+    # to fund both exploration and the separately reserved final input.
+    settings = Settings(max_rounds=1, max_tokens_budget=400000)
     messages = deepcopy(_MESSAGES)
     overhead = estimate_tokens({"messages": messages, "tools": registry.schemas()})
     messages[1]["content"] = _token_text(settings.context_window - overhead - 4500)
@@ -606,9 +640,11 @@ async def test_assistant_text_and_tool_arguments_cannot_consume_the_final_round(
             _call("submit_comment", comments=[{**_comment(), "existing_code": _token_text(12000)}])
         )
     llm = FakeLLM(first, _response(_call("task_done", summary="done")))
-    await run_agent_loop(llm, registry, messages, settings)
+    stats = await run_agent_loop(llm, registry, messages, settings)
     assert len(llm.requests) == 2 and collector.done
     assert not collector.comments
+    assert not stats.errors
+    assert bool(stats.warnings) == tool_arguments
     assert (
         estimate_tokens(
             {"messages": llm.requests[1]["messages"], "tools": llm.requests[1]["tools"]}
@@ -671,7 +707,7 @@ async def test_sdk_retries_are_disabled_and_owned_client_is_closed(
     client = _gateway(Settings(llm_model="offline", llm_api_key="fake-test-key"))
     await client.complete(_MESSAGES, [], max_output_tokens=100)
     await client.aclose()
-    assert observed["max_retries"] == 0 and observed["timeout"] == 60 and observed["closed"]
+    assert observed["max_retries"] == 0 and observed["timeout"] == 120 and observed["closed"]
 
 
 def _git(root: Path, *args: str) -> str:
@@ -722,7 +758,7 @@ async def test_full_pipeline_resolves_and_validates_suggestion_without_writing(
             _call("submit_comment", comments=[_comment()]), _call("task_done", summary="done")
         ),
     )
-    report = await review_local(root, base, settings=Settings(), llm=llm)
+    report = await review_local(root, base, settings=Settings(max_review_passes=1), llm=llm)
     assert len(report.comments) == 1 and not report.stats.errors
     assert report.comments[0].start_line == 2 and report.comments[0].suggestion_valid
     assert report.comments[0].suggestion_code.startswith("    return")
@@ -778,8 +814,8 @@ async def test_pipeline_closes_created_gateway_on_success_and_failure(
             raise RuntimeError("offline reviewer failure")
 
         monkeypatch.setattr(pipeline_module, "review_file_group", broken_review)
-        with pytest.raises(RuntimeError, match="offline reviewer failure"):
-            await review_local(repo[0], repo[1], settings=Settings())
+        report = await review_local(repo[0], repo[1], settings=Settings())
+        assert any("Reviewer pass failed" in error for error in report.stats.errors)
     else:
         report = await review_local(repo[0], repo[1], settings=Settings())
         assert not report.stats.errors
@@ -820,3 +856,54 @@ def test_cli_json_output_and_errors(
         == ReviewReport()
     )
     assert CliRunner().invoke(cli.app, ["local", "--max-rounds", "0"]).exit_code != 0
+
+
+
+@pytest.mark.parametrize("max_rounds", [1,4])
+async def test_reasoning_is_preserved_into_normal_and_grace_requests(max_rounds: int) -> None:
+    registry, collector, reads = _tools()
+    reasoning = "offline state marker: verify the already-read caller"
+    first = _response(_call("file_read",path="app.py"))
+    first.reasoning_content = reasoning
+    llm = FakeLLM(first,_response(_call("task_done",summary="done")))
+    stats = await run_agent_loop(llm,registry,_MESSAGES,Settings(max_rounds=max_rounds))
+    assistant = next(m for m in llm.requests[1]["messages"] if m["role"] == "assistant")
+    assert assistant["reasoning_content"] == reasoning
+    assert assistant["tool_calls"] == [c.to_message() for c in first.tool_calls]
+    assert collector.done and reads == ["app.py"] and not stats.errors
+
+
+async def test_large_reasoning_is_bounded_without_discarding_tool_call() -> None:
+    registry, collector, reads = _tools()
+    reasoning = _token_text(10000)
+    first = _response(_call("file_read",path="app.py"))
+    first.reasoning_content = reasoning
+    llm = FakeLLM(first,_response(_call("task_done",summary="done")))
+    stats = await run_agent_loop(llm,registry,_MESSAGES,Settings(context_window=5000,max_rounds=1))
+    assistant = next(m for m in llm.requests[1]["messages"] if m["role"] == "assistant")
+    assert assistant["reasoning_content"] and len(assistant["reasoning_content"]) < len(reasoning)
+    assert "output shortened" in assistant["reasoning_content"]
+    assert first.reasoning_content == reasoning
+    assert collector.done and reads == ["app.py"] and not stats.errors and not stats.warnings
+    assert estimate_tokens({"messages":llm.requests[1]["messages"],"tools":llm.requests[1]["tools"]}) < 5000
+
+
+@pytest.mark.parametrize("failed", [False,True])
+async def test_compression_accepts_reasoning_history_without_error_log_leak(failed: bool, caplog: pytest.LogCaptureFixture) -> None:
+    from review_agent.agents.loop import compress_history
+    from review_agent.models import RunStats
+    history = deepcopy(_MESSAGES)
+    reasoning = "OFFLINE_REASONING_SENTINEL\n" + _token_text(2300)
+    for _ in range(4):
+        call = _call("file_read",path="app.py")
+        history.extend([LLMResponse(tool_calls=[call],reasoning_content=reasoning).to_message(),
+                        {"role":"tool","tool_call_id":call.id,"content":_token_text(1800)}])
+    original = deepcopy(history)
+    result = TimeoutError("OFFLINE_REASONING_SENTINEL") if failed else LLMResponse(content="paths reviewed; pending caller",input_tokens=10,output_tokens=5)
+    llm = FakeLLM(result)
+    compact = await compress_history(llm,history,[],Settings(context_window=8000,max_tokens_budget=60000),RunStats())
+    summarized = json.loads(llm.requests[0]["messages"][1]["content"])["interactions"]
+    assert "reasoning_content" not in summarized[0]
+    assert history == original
+    assert compact == history if failed else len(compact) < len(history)
+    assert "OFFLINE_REASONING_SENTINEL" not in caplog.text

@@ -7,6 +7,7 @@ from typing import Any
 
 from review_agent.config import Settings
 from review_agent.llm.base import LLMProvider
+from review_agent.llm.budget import attempt_allowance, final_submission_bypass
 from review_agent.llm.types import (
     LLMRequest,
     LLMRequestError,
@@ -14,8 +15,9 @@ from review_agent.llm.types import (
     Messages,
     ProviderError,
     Usage,
-    estimate_tokens,
+    estimate_request_tokens,
 )
+from review_agent.tracing.context import emit
 
 
 class LLMGateway:
@@ -62,12 +64,22 @@ class LLMGateway:
             return await self._complete(request)
 
     async def _complete(self, request: LLMRequest) -> LLMResponse:
-        estimate = estimate_tokens({"messages": request.messages, "tools": request.tools})
+        estimate = estimate_request_tokens(request.messages, request.tools)
         limit = request.max_output_tokens
         charged_input = charged_output = 0
         attempt = transient_failures = 0
+        bypass = final_submission_bypass.get()
         while True:
-            if self.usage.input_tokens + self.usage.output_tokens + estimate + limit > self._budget:
+            over_total = (
+                self._budget > 0
+                and self.usage.input_tokens + self.usage.output_tokens + estimate + limit
+                > self._budget
+            )
+            over_attempt = (
+                attempt_allowance.get() is not None
+                and charged_input + charged_output + estimate + limit > attempt_allowance.get()
+            )
+            if not bypass and (over_total or over_attempt):
                 raise LLMRequestError(
                     "Insufficient budget for another model attempt.",
                     attempt,
@@ -77,6 +89,8 @@ class LLMGateway:
                 )
             attempt += 1
             self.usage.llm_calls += 1
+            emit("llm.attempt.started", attempt=attempt, model=request.model,
+                 max_output_tokens=limit, tool_choice=request.tool_choice)
             try:
                 response = await self._provider.invoke(request)
             except (ProviderError, asyncio.CancelledError) as exc:
@@ -85,6 +99,9 @@ class LLMGateway:
                 charged_output += limit
                 self.usage.input_tokens += estimate
                 self.usage.output_tokens += limit
+                emit("llm.attempt.finished", attempt=attempt, status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                     category=getattr(exc, "category", "cancelled"),
+                     input_tokens=estimate, output_tokens=limit, estimated_usage=True)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 if (
@@ -105,6 +122,9 @@ class LLMGateway:
                     ) from None
                 await self._sleep(2 ** (transient_failures - 1))
                 continue
+            emit("llm.attempt.finished", attempt=attempt, status="success",
+                 input_tokens=response.input_tokens or estimate, output_tokens=response.output_tokens or limit,
+                 estimated_usage=not response.input_tokens or not response.output_tokens)
             final_input = response.input_tokens or estimate
             final_output = response.output_tokens or limit
             self.usage.input_tokens += final_input

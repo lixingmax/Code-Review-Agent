@@ -21,6 +21,7 @@ def render_report(report: ReviewReport) -> str:
     if not report.comments:
         lines.append("审查未完整完成。" if report.stats.errors else "未发现需要报告的问题。")
     lines.extend(f"- 错误：{error}" for error in report.stats.errors)
+    lines.extend(f"- 警告：{warning}" for warning in report.stats.warnings)
     lines.extend(f"- 跳过 {item.path}：{item.reason}" for item in report.skipped_files)
     lines.append(f"Token: {report.stats.total_tokens} | 模型调用: {report.stats.llm_calls}")
     return "\n".join(lines)

@@ -1,5 +1,6 @@
 """Translate the internal contract to one OpenAI-compatible SDK request."""
 
+from collections.abc import Mapping
 from typing import Any
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
@@ -21,7 +22,7 @@ class OpenAICompatAdapter:
                 api_key=settings.llm_api_key.get_secret_value(),
                 base_url=str(settings.llm_base_url),
                 max_retries=0,
-                timeout=60,
+                timeout=settings.llm_timeout_seconds,
             )
         )
 
@@ -71,8 +72,14 @@ class OpenAICompatAdapter:
                 raise ProviderError("Model returned no choices.", transient=False)
             message = raw.choices[0].message
             usage = getattr(raw, "usage", None)
+            reasoning = getattr(message, "reasoning_content", None)
+            if not isinstance(reasoning, str) or not reasoning:
+                extra = getattr(message, "model_extra", None)
+                reasoning = extra.get("reasoning_content") if isinstance(extra, Mapping) else None
             return LLMResponse(
                 content=message.content or "",
+                reasoning_content=reasoning if isinstance(reasoning, str) else None,
+                finish_reason=getattr(raw.choices[0], "finish_reason", None),
                 tool_calls=[
                     ToolCall(call.function.name, call.function.arguments, call.id)
                     for call in (message.tool_calls or [])

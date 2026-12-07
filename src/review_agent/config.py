@@ -26,6 +26,7 @@ from pydantic_settings import (
 from pydantic_settings.sources.utils import parse_env_vars
 
 PositiveInt = Annotated[int, Field(gt=0)]
+NonNegativeInt = Annotated[int, Field(ge=0)]
 
 
 class _SafeDotEnvSource(DotEnvSettingsSource):
@@ -93,12 +94,18 @@ class Settings(BaseSettings):
         default="openai_compat", validation_alias=AliasChoices("LLM_PROVIDER", "llm_provider")
     )
     llm_model: str = Field(default="", validation_alias=AliasChoices("LLM_MODEL", "llm_model"))
+    llm_timeout_seconds: float = Field(default=120.0, gt=0)
     github_token: SecretStr | None = Field(
         default=None, validation_alias=AliasChoices("GITHUB_TOKEN", "github_token"), repr=False
     )
-    max_tokens_budget: PositiveInt = 200_000
+    max_tokens_budget: NonNegativeInt = 0
+    max_review_passes: PositiveInt = 2
+    trace_enabled: bool = True
+    trace_dir: Path = Path(".review-agent/runs")
+    trace_max_event_bytes: int = Field(default=262144, ge=2048)
     max_rounds: PositiveInt = 12
-    context_window: PositiveInt = 64_000
+    context_window: PositiveInt = 128_000
+    max_completion_tokens: PositiveInt = 8192
     max_concurrency: PositiveInt = 4
     enable_static_scan: bool = True
     enable_critic: bool = True

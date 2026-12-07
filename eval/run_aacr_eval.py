@@ -24,6 +24,7 @@ from review_agent.diff.resolver import resolve_comment
 from review_agent.llm import create_llm_gateway, estimate_tokens
 from review_agent.models import CandidateComment, ReviewReport, RunStats
 from review_agent.pipeline import _prepare, review_local
+from review_agent.tracing.progress import live_progress
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_INPUT = ROOT / "datasets/aacr-bench/v2/positive_samples.json"
@@ -228,8 +229,12 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
     settings = load_config()
     settings.max_tokens_budget = args.max_tokens_budget
     settings.max_rounds = args.max_rounds
-    if args.max_tokens_budget < 1 or args.max_rounds < 1:
-        raise ValueError("Budget and rounds must be positive")
+    if getattr(args, "max_review_passes", None) is not None:
+        if args.max_review_passes < 1:
+            raise ValueError("Review passes must be positive")
+        settings.max_review_passes = args.max_review_passes
+    if args.max_tokens_budget < 0 or args.max_rounds < 1:
+        raise ValueError("Budget must be non-negative (0=unlimited) and rounds must be positive")
     settings.mcp_servers = {}  # Fixed benchmark: no external or private tool context.
     settings.enable_critic = True
     settings.enable_static_scan = True
@@ -243,6 +248,8 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
         "budget": args.max_tokens_budget,
         "rounds": args.max_rounds,
         "context_window": settings.context_window,
+        "max_review_passes": settings.max_review_passes,
+        "max_completion_tokens": settings.max_completion_tokens,
         "max_concurrency": settings.max_concurrency,
         "filters": settings.filters.model_dump(),
         "enable_critic": settings.enable_critic,
@@ -268,11 +275,15 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
         try:
             repo = await asyncio.to_thread(prepare_repo, args.cache, case)
             started = time.monotonic()  # Exclude cache/network preparation from review time.
-            report = await (
-                baseline(repo, case, settings)
-                if args.mode == "baseline"
-                else review_local(repo, case["base_commit"], case["head_commit"], settings=settings)
-            )
+            print("Starting:", case["instance_id"], flush=True)
+            with live_progress():
+                report = await (
+                    baseline(repo, case, settings)
+                    if args.mode == "baseline"
+                    else review_local(repo, case["base_commit"], case["head_commit"], settings=settings)
+                )
+            for warning in report.stats.warnings:
+                print("Warning:", case["instance_id"], warning)
             if report.stats.errors:
                 write_json(target.with_suffix(".report.json"), report.model_dump())
                 raise ValueError("Incomplete review: " + "; ".join(report.stats.errors))
@@ -299,8 +310,9 @@ def main() -> int:
     parser.add_argument("--mode", choices=["baseline", "full"], default="full")
     parser.add_argument("--output", type=Path, default=ROOT / "eval/outputs/comparison")
     parser.add_argument("--cache", type=Path, default=ROOT / "eval/outputs/repos")
-    parser.add_argument("--max-tokens-budget", type=int, default=200000)
+    parser.add_argument("--max-tokens-budget", type=int, default=0)
     parser.add_argument("--max-rounds", type=int, default=12)
+    parser.add_argument("--max-review-passes", type=int, default=None)
     args = parser.parse_args()
     cases = freeze_subset(args.input, args.subset, args.limit)
     print(f"Frozen {len(cases)} cases: {args.subset}")

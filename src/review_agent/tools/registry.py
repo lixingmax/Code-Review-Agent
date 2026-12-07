@@ -4,12 +4,15 @@ import asyncio
 import inspect
 import json
 import re
+import subprocess
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel
+
+from review_agent.tracing.context import emit
 
 CORE_TOOL_NAMES = frozenset(
     {
@@ -79,6 +82,7 @@ class ToolRegistry:
         return [deepcopy(self._tools[name].schema) for name in selected]
 
     async def execute(self, name: str, arguments: dict[str, Any]) -> str:
+        parent = emit("tool.started", name=name, arguments=arguments)
         try:
             tool = self._tools[name]
             params = tool.parameters.model_validate(arguments)
@@ -89,6 +93,12 @@ class ToolRegistry:
                 if inspect.isawaitable(result):
                     result = await result
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        except asyncio.CancelledError:
+            emit("tool.cancelled", name=name, started_event_id=parent)
+            raise
         except Exception as exc:  # noqa: BLE001 -- tool failures must become text for the agent loop.
-            text = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
-        return bounded_text(text)
+            category = getattr(exc, "category", "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError, subprocess.TimeoutExpired)) else "tool_error")
+            text = json.dumps({"error": f"{type(exc).__name__}: {exc}", "category": category}, ensure_ascii=False)
+        text = bounded_text(text)
+        emit("tool.finished", name=name, result=text, started_event_id=parent)
+        return text

@@ -458,3 +458,148 @@ async def test_timeout_is_a_tool_error(
     monkeypatch.setattr(subprocess, "run", timeout)
     result = await registry.execute("file_read", {"path": "app.py"})
     assert "TimeoutExpired" in json.loads(result)["error"]
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_explicit_ere_search_and_literal_compatibility(history: tuple[Path, str, str], workspace: bool) -> None:
+    root, old, new = history
+    repo = GitRepo(root, old, None if workspace else new)
+    assert repo.code_search(r"def greet\(.*\)", mode="literal") == []
+    assert repo.code_search(r"def greet\(.*\)", mode="regex")[0]["path"] == "app.py"
+    assert repo.code_search("SECRET_SENTINEL", mode="regex") == []
+    assert repo.code_search("'old'", side="old", mode="regex")[0]["path"] == "app.py"
+    with pytest.raises(ValueError, match="mode=literal"):
+        repo.code_search("[", mode="regex")
+    assert repo.code_search("no_match_at_all", mode="regex") == []
+    with pytest.raises(PermissionError):
+        repo.code_search(".", path_prefix=".env", mode="regex")
+
+
+async def test_regex_errors_are_structured_and_not_empty_matches(history: tuple[Path, str, str]) -> None:
+    registry, _ = _builtins(history)
+    result = json.loads(await registry.execute("code_search", {"query": "[", "mode": "regex"}))
+    assert result["category"] == "invalid_regex" and "mode=literal" in result["error"]
+
+
+
+def test_worktree_regex_batches_and_private_records_are_inaccessible(history: tuple[Path,str,str], monkeypatch: pytest.MonkeyPatch) -> None:
+    root, old, _ = history
+    for index in range(60): _write(root,f"batch/f{index}.py","plain content")
+    _write(root,".review-agent/runs/events.jsonl","PRIVATE_SENTINEL")
+    from review_agent.config import Settings
+    from review_agent.pipeline import _prepare
+    _write(root,"private-records/events.jsonl","PRIVATE_SENTINEL")
+    repo, *_ = _prepare(root,old,None,Settings(trace_dir=root/"private-records"))
+    original = repo._run
+    greps = []
+    def run(args: Any, **kwargs: Any) -> str:
+        if args[0] == "grep" and "--no-index" in args: greps.append(args)
+        return original(args,**kwargs)
+    monkeypatch.setattr(repo,"_run",run)
+    assert repo.code_search("PRIVATE_SENTINEL",mode="regex") == []
+    assert len(greps) < 10 and any(len(args)>20 for args in greps)
+    with pytest.raises(PermissionError): repo.file_read(".review-agent/runs/events.jsonl")
+    with pytest.raises(PermissionError): repo.file_read("private-records/events.jsonl")
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_code_search_case_insensitive_and_file_patterns_security(
+    history: tuple[Path, str, str], workspace: bool
+) -> None:
+    root, old, new = history
+    repo = GitRepo(root, old, None if workspace else new)
+    # Default is case-insensitive.
+    hits = repo.code_search("GREET()")
+    assert {m["path"] for m in hits} == {"caller.py", "src/inner.py"}
+    # Explicit case_sensitive=True narrows to exact case.
+    assert repo.code_search("GREET()", case_sensitive=True) == []
+    # Include and exclude file_patterns.
+    assert [m["path"] for m in repo.code_search("greet()", file_patterns=["src/"])] == [
+        "src/inner.py"
+    ]
+    assert [
+        m["path"] for m in repo.code_search("greet()", file_patterns=[":(exclude)src/"])
+    ] == ["caller.py"]
+    assert [
+        m["path"] for m in repo.code_search("greet()", file_patterns=["*.py", "!*inner*"])
+    ] == ["caller.py"]
+    # file_patterns can never bypass sensitive-file blocking or escape repo.
+    assert repo.code_search("SECRET_SENTINEL", file_patterns=[".env", "*"]) == []
+    for bad in ["../outside", "/etc/passwd", ":(top)app.py", "C:/Windows"]:
+        with pytest.raises(ValueError):
+            repo.code_search("greet", file_patterns=[bad])
+
+
+async def test_builtin_code_search_returns_compact_grouped_text(
+    history: tuple[Path, str, str],
+) -> None:
+    registry, _ = _builtins(history)
+    output = await registry.execute(
+        "code_search", {"query": "GREET()", "file_patterns": ["src/"]}
+    )
+    assert output.startswith("File: src/inner.py\n1|greet()")
+    assert not output.lstrip().startswith("[")
+    empty = await registry.execute("code_search", {"query": "DOES_NOT_EXIST_ANYWHERE"})
+    assert empty == "No matches found."
+
+
+async def test_builtin_file_read_includes_total_lines_and_file_find_supports_keywords(
+    history: tuple[Path, str, str],
+) -> None:
+    registry, _ = _builtins(history)
+    read_out = await registry.execute("file_read", {"path": "app.py", "start_line": 1, "end_line": 2})
+    assert "File: app.py (Total lines: 2)" in read_out
+    assert "LINE_RANGE: 1-2 | TRUNCATED: false" in read_out
+    assert "2:     return 'new'" in read_out
+    found = json.loads(await registry.execute("file_find", {"pattern": "INNER"}))
+    assert found == ["src/inner.py"]
+    found_path = json.loads(await registry.execute("file_find", {"pattern": "src/inner"}))
+    assert found_path == ["src/inner.py"]
+
+
+def test_old_side_uses_merge_base_when_base_branch_diverges(tmp_path: Path) -> None:
+    root = tmp_path / "diverged"
+    root.mkdir()
+    _git(root, "init")
+    _write(root, "app.py", "def keep():\n    return 'ancestor'\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "ancestor")
+    ancestor = _git(root, "rev-parse", "HEAD")
+
+    # Feature PR branches from ancestor and modifies only 1 line.
+    _git(root, "checkout", "-b", "feature")
+    _write(root, "app.py", "def keep():\n    return 'pr_change'\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "pr change")
+    head = _git(root, "rev-parse", "HEAD")
+
+    # Base branch advances independently with 200 extra lines and an unrelated file.
+    _git(root, "checkout", ancestor)
+    _git(root, "checkout", "-b", "main_tip")
+    _write(
+        root,
+        "app.py",
+        "def keep():\n    return 'ancestor'\n" + "def main_only():\n    pass\n" * 50,
+    )
+    _write(root, "main_extra.py", "MAIN_ONLY_MARKER = 1\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "main advanced")
+    base = _git(root, "rev-parse", "HEAD")
+
+    repo = GitRepo(root, base, head)
+    assert repo.base_ref == base
+    assert repo.old_ref == ancestor
+    assert repo.head_ref == head
+
+    diff = repo.get_diff()
+    assert "main_extra.py" not in diff and "main_only" not in diff
+    assert "pr_change" in diff
+
+    # Old-side reads, searches, and file listings must match merge-base (ancestor), not main_tip.
+    old_text = repo.file_read("app.py", 1, 200, side="old")
+    assert "ancestor" in old_text and "main_only" not in old_text
+    assert repo.code_search("MAIN_ONLY_MARKER", side="old") == []
+    assert "main_extra.py" not in repo.file_find("*.py", side="old")
+
+
+

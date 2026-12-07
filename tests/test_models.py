@@ -57,8 +57,9 @@ def candidate_data(**overrides: Any) -> dict[str, Any]:
 def test_default_settings_need_no_credentials() -> None:
     settings = load_config(env_file=None)
     assert settings.llm_api_key is None
-    assert settings.max_tokens_budget == 200_000
-    assert settings.context_window == 64_000
+    assert settings.max_tokens_budget == 0
+    assert settings.context_window == 128_000
+    assert settings.max_completion_tokens == 8192
     assert settings.max_rounds == 12
     assert settings.max_concurrency == 4
     assert settings.mcp_servers == {}
@@ -134,12 +135,18 @@ def test_secrets_are_redacted(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "field", ["max_tokens_budget", "max_rounds", "context_window", "max_concurrency"]
+    "field", ["max_rounds", "context_window", "max_concurrency"]
 )
 @pytest.mark.parametrize("value", [0, -1])
 def test_nonpositive_limits_rejected(field: str, value: int) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **{field: value})
+
+
+def test_negative_token_budget_rejected_while_zero_means_unlimited() -> None:
+    assert Settings(_env_file=None, max_tokens_budget=0).max_tokens_budget == 0
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, max_tokens_budget=-1)
 
 
 def test_unknown_options_cannot_disable_safety() -> None:

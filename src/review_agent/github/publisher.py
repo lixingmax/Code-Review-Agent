@@ -185,6 +185,8 @@ def render_summary_body(
         ),
         "",
     ]
+    if stats.warnings:
+        lines.extend(["运行警告：", *[f"- {w}" for w in stats.warnings], ""])
     if stats.errors:
         lines.extend(["审查未完整完成，以下结果仅供参考：", *[f"- {e}" for e in stats.errors], ""])
     if not overflow and not stats.errors:

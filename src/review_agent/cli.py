@@ -18,6 +18,7 @@ from review_agent.github import (
     publish_report,
 )
 from review_agent.pipeline import review_local
+from review_agent.tracing.progress import live_progress
 
 app = typer.Typer(no_args_is_help=True)
 console = Console()
@@ -40,7 +41,8 @@ async def _review_pull_request(
     async with GitHubClient(settings.github_token, repository=repository) as client:
         pull = await client.get_pull(number)
         files = await client.list_pull_files(number)
-        report = await review_local(workspace, pull.base_sha, pull.head_sha, settings=settings)
+        with live_progress():
+            report = await review_local(workspace, pull.base_sha, pull.head_sha, settings=settings)
         return await publish_report(
             report,
             client=client,
@@ -56,9 +58,12 @@ def local(
     base: Annotated[str, typer.Option("--base")] = "HEAD",
     head: Annotated[str | None, typer.Option("--head")] = None,
     json_out: Annotated[Path | None, typer.Option("--json-out")] = None,
-    max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=1)] = None,
+    max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=0)] = None,
     max_rounds: Annotated[int | None, typer.Option("--max-rounds", min=1)] = None,
     no_critic: Annotated[bool, typer.Option("--no-critic")] = False,
+    max_review_passes: Annotated[int | None, typer.Option("--max-review-passes", min=1)] = None,
+    trace_dir: Annotated[Path | None, typer.Option("--trace-dir")] = None,
+    no_trace: Annotated[bool, typer.Option("--no-trace")] = False,
 ) -> None:
     """Review tracked workspace changes, or compare base...head commits."""
     try:
@@ -69,7 +74,14 @@ def local(
             settings.max_rounds = max_rounds
         if no_critic:
             settings.enable_critic = False
-        report = asyncio.run(review_local(repo, base, head, settings=settings))
+        if max_review_passes is not None:
+            settings.max_review_passes = max_review_passes
+        if trace_dir is not None:
+            settings.trace_dir = trace_dir
+        if no_trace:
+            settings.trace_enabled = False
+        with live_progress():
+            report = asyncio.run(review_local(repo, base, head, settings=settings))
         table = Table("Severity", "File / new lines", "Finding")
         for comment in report.comments:
             location = (
@@ -85,6 +97,7 @@ def local(
             f"Tokens: {report.stats.total_tokens} | Model calls: {report.stats.llm_calls} | "
             f"Seconds: {report.stats.duration_seconds:.2f}"
         )
+        console.print(Text(f"Trace: {report.stats.trace_status}" + (f" | {report.stats.trace_path}" if report.stats.trace_path else "")))
         for skipped in report.skipped_files:
             console.print(Text(f"Skipped {skipped.path}: {skipped.reason}"))
         for dropped in report.dropped_comments:
@@ -93,6 +106,8 @@ def local(
                     f"Critic dropped {dropped.comment.path}: {dropped.reason} — {dropped.reasoning}"
                 )
             )
+        for warning in report.stats.warnings:
+            console.print(Text(f"Warning: {warning}", style="yellow"))
         for error in report.stats.errors:
             console.print(Text(error, style="yellow"))
         if json_out is not None:
@@ -115,7 +130,7 @@ def github(
     workspace: Annotated[Path, typer.Option("--workspace", exists=True, file_okay=False)] = Path(
         "."
     ),
-    max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=1)] = None,
+    max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=0)] = None,
     max_rounds: Annotated[int | None, typer.Option("--max-rounds", min=1)] = None,
 ) -> None:
     """Review a GitHub pull request and publish inline comments."""

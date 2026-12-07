@@ -67,6 +67,17 @@ def estimate_tokens(value: Any) -> int:
     return len(text.encode("utf-8", errors="replace")) // 3 + 128
 
 
+def estimate_request_tokens(messages: Messages, tools: list[dict[str, Any]]) -> int:
+    """Estimate billable prompt tokens, excluding replay-only assistant reasoning_content."""
+    visible = [
+        {key: value for key, value in message.items() if key != "reasoning_content"}
+        if message.get("role") == "assistant" and "reasoning_content" in message
+        else message
+        for message in messages
+    ]
+    return estimate_tokens({"messages": visible, "tools": tools})
+
+
 @dataclass(frozen=True)
 class ToolCall:
     name: str
@@ -89,9 +100,17 @@ class LLMResponse:
     output_tokens: int = 0
     attempts: int = 1
     estimated_usage: bool = False
+    finish_reason: str | None = None
+    trace_request_id: str | None = None
+    trace_event_id: str | None = None
+    reasoning_content: str | None = None
 
     def to_message(self) -> dict[str, Any]:
-        message: dict[str, Any] = {"role": "assistant", "content": self.content or None}
+        message: dict[str, Any] = {"role": "assistant"}
+        if self.content or not self.tool_calls:
+            message["content"] = self.content or None
+        if self.reasoning_content:
+            message["reasoning_content"] = self.reasoning_content
         if self.tool_calls:
             message["tool_calls"] = [call.to_message() for call in self.tool_calls]
         return message

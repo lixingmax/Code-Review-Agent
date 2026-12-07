@@ -18,7 +18,8 @@ from review_agent.agents.loop import (
     review_context,
     run_agent_loop,
 )
-from review_agent.agents.planner import plan_groups
+from review_agent.agents.planner import plan_groups, plan_review_risks
+from review_agent.agents.reviewer import review_file_group
 from review_agent.config import Settings
 from review_agent.diff.parser import parse_diff
 from review_agent.llm import LLMRequestError, LLMResponse, ToolCall, estimate_tokens
@@ -75,10 +76,109 @@ async def test_small_change_skips_planner() -> None:
     groups = await plan_groups(llm, changed, Settings(), stats=RunStats())
     assert groups == [changed] and not llm.requests
     assert await plan_groups(llm, [], Settings(), stats=RunStats()) == []
+    # < 4 files with >= 200 changed lines splits per file without calling the grouping LLM.
+    heavy = files(3)
+    for file in heavy:
+        file.insertions, file.deletions = 50, 30
+    assert await plan_groups(llm, heavy, Settings(), stats=RunStats()) == [[f] for f in heavy]
+    assert not llm.requests
+
+
+@pytest.mark.parametrize("sizes,expected", [([49], False), ([50], True), ([49, 49], False),
+                                           ([49, 51], True), ([50, 50], True)])
+async def test_risk_plan_thresholds_and_raw_diff(sizes: list[int], expected: bool) -> None:
+    changed, stats = files(len(sizes)), RunStats()
+    for file, size in zip(changed, sizes, strict=True):
+        file.insertions, file.deletions = size, 0
+    llm = FakeLLM(response("Summary: change\n1. [high] inspect callers → code_search old"))
+    plan = await plan_review_risks(llm, changed, ["other.py"], Settings(), stats)
+    assert bool(plan) == expected and stats.llm_calls == int(expected)
+    if expected:
+        request = llm.requests[0]
+        assert not request["tools"]
+        assert changed[0].raw_patch in request["messages"][1]["content"]
+        assert "<review_files>" in request["messages"][1]["content"]
+
+
+async def test_risk_plan_failure_and_low_budget_fail_open() -> None:
+    changed, stats = files(1), RunStats()
+    changed[0].insertions = 50
+    llm = FakeLLM(LLMRequestError("offline", 2, 100, 30))
+    assert await plan_review_risks(llm, changed, [], Settings(), stats) == ""
+    assert stats.total_tokens == 130 and stats.llm_calls == 2 and not stats.errors
+    llm = FakeLLM()
+    assert await plan_review_risks(
+        llm, changed, [], Settings(max_tokens_budget=100), RunStats()
+    ) == ""
+    assert not llm.requests
+
+
+async def test_pipeline_passes_risk_plan_and_charges_group_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    changed = files(1)
+    changed[0].insertions = 50
+    llm = FakeLLM(response("Summary: inspect boundary"))
+    monkeypatch.setattr(pipeline, "_prepare", lambda *args: (object(), changed, changed, [], []))
+    monkeypatch.setattr(pipeline, "_read_rules", lambda repo: "")
+
+    async def review(
+        client: Any, repo: Any, group: Any, diffs: Any, settings: Settings, *,
+        stats: RunStats, review_plan: str,
+    ) -> tuple[list[Any], RunStats]:
+        assert review_plan == "Summary: inspect boundary"
+        assert stats.total_tokens == 0 and stats.llm_calls == 0
+        assert settings.max_tokens_budget == 199960
+        stats.input_tokens += 20
+        stats.llm_calls += 1
+        return [], stats
+
+    monkeypatch.setattr(pipeline, "review_file_group", review)
+    report = await pipeline.review_local(
+        "ignored",
+        llm=llm,
+        settings=Settings(
+            max_tokens_budget=200_000,
+            enable_static_scan=False,
+            enable_critic=False,
+            max_review_passes=1,
+        ),
+    )
+    assert report.stats.total_tokens == 60 and report.stats.llm_calls == 2
+    assert not report.stats.errors
+
+
+async def test_reviewer_receives_multiline_diffs_plan_and_other_paths() -> None:
+    changed = files(2)
+    changed[0].path = 'a"b.py'
+    llm = FakeLLM(LLMResponse(tool_calls=[ToolCall("task_done", '{"summary":"done"}')]))
+    await review_file_group(
+        llm, SimpleNamespace(), changed[:1], {f.path: f for f in changed}, Settings(),
+        review_plan="Summary: verify callers",
+    )
+    prompt = llm.requests[0]["messages"][1]["content"]
+    assert changed[0].raw_patch in prompt and "\\n" not in prompt
+    assert "<review_files>" in prompt and "<other_changed_files>" in prompt
+    assert '"f1.py"' in prompt and "### Review Plan\nSummary: verify callers" in prompt
+    system = llm.requests[0]["messages"][0]["content"]
+    assert "every file" in system and "immediately" in system
+
+
+async def test_structured_compression_retains_more_than_2048_characters() -> None:
+    sections = ["Identified Code Issues", "Tool Call Conclusions", "Completed Tasks",
+                "Pending Tasks", "Current Focus"]
+    summary = "\n".join("### " + name + "\n" + "evidence " * 60 for name in sections)
+    assert 2048 < len(summary) < 4096
+    llm = FakeLLM(response(summary))
+    compact = await compress_history(llm, history(), [], Settings(context_window=12000), RunStats())
+    assert summary in compact[1]["content"]
+    for section in sections:
+        assert "### " + section in llm.requests[0]["messages"][0]["content"]
 
 
 async def test_grouping_uses_only_metadata_covers_missing_and_removes_duplicates() -> None:
-    llm, changed, stats = FakeLLM(response("[[2,0,2],[0,1]]")), files(), RunStats()
+    fenced = '```json\n[{"label": "core", "files": [2, 0, 2]}, {"label": "aux", "files": [0, 1]}]\n```'
+    llm, changed, stats = FakeLLM(response(fenced)), files(), RunStats()
     groups = await plan_groups(llm, changed, Settings(), stats=stats)
     assert [[file.path for file in group] for group in groups] == [
         ["f2.py", "f0.py"],
@@ -87,6 +187,8 @@ async def test_grouping_uses_only_metadata_covers_missing_and_removes_duplicates
     ]
     prompt = json.dumps(llm.requests)
     assert "undefined" not in prompt and "old = 1" not in prompt and '"patch"' not in prompt
+    assert "[0] MODIFIED f0.py (+1/-1)" in llm.requests[0]["messages"][1]["content"]
+    assert "semantically related clusters" in llm.requests[0]["messages"][0]["content"]
     assert stats.llm_calls == 1 and stats.total_tokens == 40
 
 
@@ -110,18 +212,30 @@ async def test_planner_budget_and_size_guards() -> None:
     groups = await plan_groups(llm, changed, Settings(max_tokens_budget=1), stats=RunStats())
     assert len(groups) == 4 and not llm.requests
     changed = files(23)
-    llm = FakeLLM(response(json.dumps([list(range(23))])))
+    llm = FakeLLM(response(json.dumps([{"label": "all", "files": list(range(23))}])))
     groups = await plan_groups(llm, changed, Settings(), stats=RunStats())
     assert [len(group) for group in groups] == [10, 10, 3]
-    for file in changed:
+    # Oversized groups pack greedily under context_window // 2 instead of exploding to 1-per-group.
+    packed = files(5)
+    for file in packed:
         file.raw_patch = _token_text(4000)
     groups = await plan_groups(
-        FakeLLM(response(json.dumps([list(range(23))]))),
-        changed,
+        FakeLLM(response('[{"label": "bulk", "files": [0, 1, 2, 3, 4]}]')),
+        packed,
         Settings(context_window=20000),
         stats=RunStats(),
     )
-    assert len(groups) == 23
+    assert [len(group) for group in groups] == [2, 2, 1]
+    # Files individually exceeding half the window still isolate safely without dropping.
+    for file in packed:
+        file.raw_patch = _token_text(6000)
+    groups = await plan_groups(
+        FakeLLM(response('[{"label": "bulk", "files": [0, 1, 2, 3, 4]}]')),
+        packed,
+        Settings(context_window=20000),
+        stats=RunStats(),
+    )
+    assert [len(group) for group in groups] == [1, 1, 1, 1, 1]
 
 
 def history() -> list[dict[str, Any]]:
@@ -168,18 +282,17 @@ async def test_below_threshold_does_not_summarize(window: int) -> None:
     assert not llm.requests
 
 
-async def test_remaining_group_budget_triggers_early_compression() -> None:
+async def test_low_remaining_budget_alone_does_not_trigger_premature_compression() -> None:
     original = history()
     settings = Settings(context_window=64000, max_tokens_budget=32000)
     stats = RunStats(input_tokens=2000)
-    llm = FakeLLM(response("f0.py: verified evidence; preserve return value.name"))
+    llm = FakeLLM()
     llm.max_attempts = 3
     assert estimate_tokens({"messages": original, "tools": []}) < settings.context_window * 0.7
     assert estimate_tokens({"messages": original, "tools": []}) > (32000 - 2000) * 0.35
     compact = await compress_history(llm, original, [], settings, stats, frozen=original[:2])
-    assert len(llm.requests) == 1 and stats.total_tokens == 2040
-    assert compact[:1] == original[:1] and compact[2:] == original[-4:]
-    assert estimate_tokens(compact) < estimate_tokens(original)
+    assert not llm.requests and compact == original and stats.total_tokens == 2000
+    assert stats.loop_stop_reason != "compression_limit"
 
 
 async def test_compact_correction_keeps_previously_compressed_evidence() -> None:
@@ -196,17 +309,51 @@ async def test_compact_correction_keeps_previously_compressed_evidence() -> None
     assert estimate_tokens({"messages": correction, "tools": []}) <= 4000
 
 
-@pytest.mark.parametrize("budget", [0, 1, 2, 100, 160000])
-def test_weighted_group_budgets_never_exceed_total_and_protect_floor(budget: int) -> None:
-    changed = files(3)
-    for file, tokens in zip(changed, [200, 1000, 5000], strict=True):
-        file.raw_patch = _token_text(tokens)
-    allowances = pipeline._group_budgets([[file] for file in changed], budget)
-    assert sum(allowances) == budget
-    assert min(allowances) >= min(4096, budget // 6)
-    if budget == 160000:
-        assert allowances[0] < allowances[1] < allowances[2]
-    assert pipeline._group_budgets([], budget) == []
+async def test_shared_global_budget_and_unlimited_mode_across_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    changed = files(4)
+    seen_clients: list[Any] = []
+    seen_budgets: list[int] = []
+    monkeypatch.setattr(pipeline, "_prepare", lambda *args: (object(), changed, changed, [], []))
+    monkeypatch.setattr(pipeline, "_read_rules", lambda repo: "")
+
+    async def review(
+        client: Any, repo: Any, group: Any, diffs: Any, settings: Settings, *, stats: RunStats
+    ) -> tuple[list[Any], RunStats]:
+        seen_clients.append(client)
+        seen_budgets.append(settings.max_tokens_budget)
+        stats.input_tokens += 10
+        stats.llm_calls += 1
+        return [], stats
+
+    monkeypatch.setattr(pipeline, "review_file_group", review)
+    # Unlimited (default 0): every group gets unlimited budget (0), no slicing.
+    report = await pipeline.review_local(
+        "ignored",
+        llm=FakeLLM(response("[[0],[1,2,3]]")),
+        settings=Settings(enable_static_scan=False, enable_critic=False, max_review_passes=1),
+    )
+    assert not report.stats.errors and seen_budgets == [0, 0]
+    assert seen_clients[0].shared is seen_clients[1].shared and seen_clients[0].remaining is None
+
+    # Positive global budget: groups share ONE SharedBudget pool rather than diff-sliced shares.
+    seen_clients.clear()
+    seen_budgets.clear()
+    report2 = await pipeline.review_local(
+        "ignored",
+        llm=FakeLLM(response("[[0],[1,2,3]]")),
+        settings=Settings(
+            max_tokens_budget=100_000,
+            enable_static_scan=False,
+            enable_critic=False,
+            max_review_passes=1,
+        ),
+    )
+    assert not report2.stats.errors
+    assert seen_clients[0].shared is seen_clients[1].shared
+    assert seen_clients[0].budget == 100_000
+    assert all(b > 90_000 for b in seen_budgets)
 
 
 async def test_summary_failure_preserves_history_and_charges_usage() -> None:
@@ -512,3 +659,28 @@ async def test_real_git_pipeline_metadata_plan_to_all_four_reviewers(tmp_path: P
     assert all(
         "Project convention" in request["messages"][1]["content"] for request in llm.requests[1:]
     )
+
+
+
+async def test_compression_events_link_the_actual_summary_request(tmp_path: Path) -> None:
+    from review_agent.models import ReviewReport
+    from review_agent.tracing.client import ObservedClient
+    from review_agent.tracing.recorder import read_events
+    from review_agent.tracing.run import record_run
+    original = history()
+    report = ReviewReport()
+    settings = Settings(context_window=12000,trace_dir=tmp_path)
+    with record_run(settings,report):
+        await compress_history(ObservedClient(FakeLLM(response("summary"))),original,[],settings,RunStats())
+    events, _ = read_events(Path(report.stats.trace_path)/"events.jsonl")
+    start = next(e for e in events if e.type == "compression.started")
+    request = next(e for e in events if e.type == "llm.request")
+    assert request.parent_event_id == start.event_id
+
+
+@pytest.mark.parametrize("content,finish", [("", "stop"),("too long"*1000,"stop"),("unfinished","length")])
+async def test_invalid_compression_keeps_history_and_signals_safe_finish(content: str, finish: str) -> None:
+    original, stats = history(), RunStats()
+    llm = FakeLLM(LLMResponse(content=content,input_tokens=10,output_tokens=5,finish_reason=finish))
+    compact = await compress_history(llm,original,[],Settings(context_window=12000),stats)
+    assert compact == original and stats.loop_stop_reason == "compression_limit"

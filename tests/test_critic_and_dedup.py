@@ -120,13 +120,24 @@ async def test_critic_has_independent_context_and_exact_source_margin() -> None:
     assert list(CriticDecision.model_fields) == ["analysis", "drop_ids"]
 
 
-@pytest.mark.parametrize("verdict", ["code_not_found", "nitpick_only"])
-async def test_ordinary_findings_may_be_removed_for_allowed_reasons(verdict: str) -> None:
-    llm = FakeLLM(decision(("one", verdict, "")))
+async def test_ordinary_findings_may_be_removed_for_code_not_found_but_not_nitpick() -> None:
+    llm = FakeLLM(decision(("one", "code_not_found", "")))
     kept, dropped = await review_comments(
         llm, [comment()], [source()], Settings(), stats=RunStats()
     )
-    assert not kept and dropped[0].reason == verdict
+    assert not kept and dropped[0].reason == "code_not_found"
+    # nitpick_only is no longer an allowed verdict and fails open (keeps findings).
+    candidate = comment()
+    kept_nit, dropped_nit = await review_comments(
+        FakeLLM(decision(("one", "nitpick_only", ""))),
+        [candidate],
+        [source()],
+        Settings(),
+        stats=RunStats(),
+    )
+    assert kept_nit == [candidate] and not dropped_nit
+    schema = json.dumps(CriticDecision.model_json_schema())
+    assert "nitpick_only" not in schema
 
 
 @pytest.mark.parametrize(
@@ -143,7 +154,7 @@ async def test_ordinary_findings_may_be_removed_for_allowed_reasons(verdict: str
 async def test_protected_findings_require_source_contradiction(values: Any) -> None:
     candidate = comment(**values)
     kept, dropped = await review_comments(
-        FakeLLM(decision(("one", "nitpick_only", ""))),
+        FakeLLM(decision(("one", "code_not_found", ""))),
         [candidate],
         [source()],
         Settings(),
@@ -179,7 +190,7 @@ async def test_protection_includes_evidence_and_unclosed_resource_wording() -> N
     ]:
         candidate = comment(content=content, evidence=evidence)
         kept, dropped = await review_comments(
-            FakeLLM(decision(("one", "nitpick_only", ""))),
+            FakeLLM(decision(("one", "code_not_found", ""))),
             [candidate],
             [source()],
             Settings(),
@@ -241,7 +252,7 @@ async def test_critic_failure_is_fail_open_and_still_charged(
     assert "keeping findings" in caplog.text and "secret error" not in caplog.text
 
 
-async def test_empty_unresolved_missing_source_and_tiny_budget_skip_calls() -> None:
+async def test_empty_unresolved_missing_source_and_tiny_context_skip_calls() -> None:
     llm = FakeLLM()
     assert await review_comments(llm, [], [], Settings(), stats=RunStats()) == ([], [])
     candidate = comment(start=None)
@@ -255,10 +266,26 @@ async def test_empty_unresolved_missing_source_and_tiny_budget_skip_calls() -> N
         [comment()],
         [],
     )
+    # Tiny context window skips Critic safely (fail-open).
     await review_comments(
-        llm, [comment()], [source()], Settings(max_tokens_budget=1), stats=RunStats()
+        llm, [comment()], [source()], Settings(context_window=100), stats=RunStats()
     )
     assert not llm.requests
+
+    # Exhausted token budget does NOT skip Critic (runs via final_submission_scope).
+    from review_agent.llm.budget import BudgetClient
+
+    approving = FakeLLM(LLMResponse(tool_calls=[ToolCall("approve_all_comments", "{}")]))
+    exhausted_client = BudgetClient(approving, budget=1)
+    exhausted_client.spent = 100
+    kept, dropped = await review_comments(
+        exhausted_client,
+        [comment()],
+        [source()],
+        Settings(max_tokens_budget=1),
+        stats=RunStats(input_tokens=100),
+    )
+    assert len(approving.requests) == 1 and len(kept) == 1 and not dropped
 
 
 async def test_duplicate_ids_do_not_remove_multiple_findings() -> None:
@@ -370,14 +397,14 @@ def critic_result() -> LLMResponse:
     return decision(
         ("null", "factually_contradicted", "if value is None:\n        return ''"),
         ("bug", "keep", ""),
-        ("style", "nitpick_only", ""),
+        ("style", "code_not_found", ""),
         ("bug-copy", "keep", ""),
     )
 
 
 async def test_pipeline_critic_then_dedup_and_disabled_baseline(repo: Path) -> None:
     llm = FakeLLM(reviewer_result(), critic_result())
-    report = await pipeline.review_local(repo, llm=llm, settings=Settings(enable_static_scan=False))
+    report = await pipeline.review_local(repo, llm=llm, settings=Settings(enable_static_scan=False, max_review_passes=1))
     assert [item.id for item in report.comments] == ["bug"]
     assert [item.comment.id for item in report.dropped_comments] == ["null", "style"]
     assert report.comments[0].start_line == 4 and report.stats.critic_filtered == 2
@@ -387,7 +414,7 @@ async def test_pipeline_critic_then_dedup_and_disabled_baseline(repo: Path) -> N
     assert not llm.closed  # Caller-owned clients remain caller-owned.
     llm = FakeLLM(reviewer_result())
     baseline = await pipeline.review_local(
-        repo, llm=llm, settings=Settings(enable_static_scan=False, enable_critic=False)
+        repo, llm=llm, settings=Settings(enable_static_scan=False, enable_critic=False, max_review_passes=1)
     )
     assert len(llm.requests) == 1 and not baseline.dropped_comments
     assert [item.id for item in baseline.comments] == ["null"]
@@ -398,15 +425,32 @@ def test_local_cli_displays_critic_audit_and_exports_json(
 ) -> None:
     llm = FakeLLM(reviewer_result(), critic_result())
     monkeypatch.setattr(pipeline, "create_llm_gateway", lambda settings: llm)
-    monkeypatch.setattr(cli, "load_config", lambda: Settings(enable_static_scan=False))
+    monkeypatch.setattr(cli, "load_config", lambda: Settings(enable_static_scan=False, max_review_passes=1))
     output = repo / "report.json"
     result = CliRunner().invoke(cli.app, ["local", "--repo", str(repo), "--json-out", str(output)])
     assert result.exit_code == 0, result.output
     assert "Critic filtered: 2" in result.output and "factually_contradicted" in result.output
-    assert "nitpick_only" in result.output and llm.closed
+    assert "code_not_found" in result.output and llm.closed
     data = json.loads(output.read_text(encoding="utf-8", errors="replace"))
     assert data["stats"]["critic_filtered"] == 2 and len(data["dropped_comments"]) == 2
     print(result.output)
+
+
+async def test_critic_approve_all_comments_shortcut_keeps_all_findings() -> None:
+    comments = [comment("one"), comment("two", start=23)]
+    llm = FakeLLM(
+        LLMResponse(
+            tool_calls=[ToolCall("approve_all_comments", "{}")],
+            input_tokens=40,
+            output_tokens=10,
+        )
+    )
+    stats = RunStats()
+    kept, dropped = await review_comments(llm, comments, [source()], Settings(), stats=stats)
+    assert kept == comments and not dropped and stats.critic_filtered == 0
+    tool_names = [tool["function"]["name"] for tool in llm.requests[0]["tools"]]
+    assert tool_names == ["submit_critic_review", "approve_all_comments"]
+
 
 
 def test_cli_no_critic_disables_only_verification(
@@ -414,7 +458,7 @@ def test_cli_no_critic_disables_only_verification(
 ) -> None:
     llm = FakeLLM(reviewer_result())
     monkeypatch.setattr(pipeline, "create_llm_gateway", lambda settings: llm)
-    monkeypatch.setattr(cli, "load_config", lambda: Settings(enable_static_scan=False))
+    monkeypatch.setattr(cli, "load_config", lambda: Settings(enable_static_scan=False, max_review_passes=1))
     result = CliRunner().invoke(cli.app, ["local", "--repo", str(repo), "--no-critic"])
     assert result.exit_code == 0 and len(llm.requests) == 1
     assert "Critic filtered: 0" in result.output
