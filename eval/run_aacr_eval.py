@@ -24,6 +24,7 @@ from review_agent.diff.resolver import resolve_comment
 from review_agent.llm import create_llm_gateway, estimate_tokens
 from review_agent.models import CandidateComment, ReviewReport, RunStats
 from review_agent.pipeline import _prepare, review_local
+from review_agent.tracing.progress import live_progress
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_INPUT = ROOT / "datasets/aacr-bench/v2/positive_samples.json"
@@ -274,11 +275,13 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
         try:
             repo = await asyncio.to_thread(prepare_repo, args.cache, case)
             started = time.monotonic()  # Exclude cache/network preparation from review time.
-            report = await (
-                baseline(repo, case, settings)
-                if args.mode == "baseline"
-                else review_local(repo, case["base_commit"], case["head_commit"], settings=settings)
-            )
+            print("Starting:", case["instance_id"], flush=True)
+            with live_progress():
+                report = await (
+                    baseline(repo, case, settings)
+                    if args.mode == "baseline"
+                    else review_local(repo, case["base_commit"], case["head_commit"], settings=settings)
+                )
             for warning in report.stats.warnings:
                 print("Warning:", case["instance_id"], warning)
             if report.stats.errors:

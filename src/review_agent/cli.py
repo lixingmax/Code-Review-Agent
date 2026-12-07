@@ -18,6 +18,7 @@ from review_agent.github import (
     publish_report,
 )
 from review_agent.pipeline import review_local
+from review_agent.tracing.progress import live_progress
 
 app = typer.Typer(no_args_is_help=True)
 console = Console()
@@ -40,7 +41,8 @@ async def _review_pull_request(
     async with GitHubClient(settings.github_token, repository=repository) as client:
         pull = await client.get_pull(number)
         files = await client.list_pull_files(number)
-        report = await review_local(workspace, pull.base_sha, pull.head_sha, settings=settings)
+        with live_progress():
+            report = await review_local(workspace, pull.base_sha, pull.head_sha, settings=settings)
         return await publish_report(
             report,
             client=client,
@@ -78,7 +80,8 @@ def local(
             settings.trace_dir = trace_dir
         if no_trace:
             settings.trace_enabled = False
-        report = asyncio.run(review_local(repo, base, head, settings=settings))
+        with live_progress():
+            report = asyncio.run(review_local(repo, base, head, settings=settings))
         table = Table("Severity", "File / new lines", "Finding")
         for comment in report.comments:
             location = (
