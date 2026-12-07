@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from review_agent.agents.loop import record_usage
 from review_agent.config import Settings
 from review_agent.llm import LLMClient, estimate_tokens
+from review_agent.llm.budget import final_submission_scope
 from review_agent.models import DroppedComment, FileDiff, ResolvedComment, RunStats
 from review_agent.tracing.context import emit
 
@@ -203,14 +204,14 @@ async def review_comments(
             4096,
             settings.max_completion_tokens,
             settings.context_window - estimate,
-            (settings.max_tokens_budget - stats.total_tokens) - estimate,
         )
         if limit < 256 * len(batch):
-            emit("critic.skipped", reason="insufficient_budget", finding_ids=[i["finding"]["id"] for i in batch])
-            logger.warning("Critic kept findings: insufficient context or token budget")
+            emit("critic.skipped", reason="insufficient_context", finding_ids=[i["finding"]["id"] for i in batch])
+            logger.warning("Critic kept findings: insufficient context window")
             continue
         try:
-            response = await llm.complete(messages, _CRITIC_TOOLS, max_output_tokens=limit)
+            with final_submission_scope():
+                response = await llm.complete(messages, _CRITIC_TOOLS, max_output_tokens=limit)
             record_usage(stats, response, estimate)
         except Exception as exc:  # noqa: BLE001 -- fail open: never lose findings on provider failure.
             record_usage(stats, exc, estimate)

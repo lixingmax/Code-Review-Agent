@@ -17,7 +17,7 @@ from review_agent.config import Settings, load_config
 from review_agent.diff.filter import _sensitive, filter_diffs
 from review_agent.diff.parser import parse_diff
 from review_agent.llm import LLMClient, create_llm_gateway, estimate_tokens
-from review_agent.llm.budget import BudgetClient
+from review_agent.llm.budget import BudgetClient, SharedBudget
 from review_agent.mcp.client import MCPToolManager
 from review_agent.models import (
     DroppedComment,
@@ -187,10 +187,7 @@ async def _run_review(
     rules = await asyncio.to_thread(_read_rules, repo)
     groups = await plan_groups(client, files, settings, stats=report.stats)
     emit("grouping.finished", groups=[[f.path for f in group] for group in groups])
-    remaining = max(0, settings.max_tokens_budget - report.stats.total_tokens)
-    # Keep a shared reserve for independent verification after all groups finish.
-    review_budget = remaining  # Each group session reserves its own incremental Critic budget.
-    allowances = _group_budgets(groups, review_budget)
+    shared_budget = SharedBudget(settings.max_tokens_budget, spent=report.stats.total_tokens)
     semaphore = asyncio.Semaphore(settings.max_concurrency)
     diff_map = {file.path: file for file in all_diffs}
 
@@ -198,13 +195,11 @@ async def _run_review(
         index: int, group: list[FileDiff]
     ) -> tuple[list[ResolvedComment], RunStats]:
         stats = RunStats()
-        allowance = allowances[index - 1]
-        if allowance < 1:
-            stats.errors.append("Insufficient review budget for this group.")
-            return [], stats
-        group_settings = settings.model_copy(update={"max_tokens_budget": allowance})
         async with semaphore:
-            # Independent gateways allow actual concurrent LLM calls without multiplying budget.
+            if shared_budget.exceeded:
+                stats.errors.append("Insufficient review budget for this group.")
+                return [], stats
+            # Independent gateways allow concurrent LLM calls while sharing one global budget pool.
             owned = None
             paths = {file.path for file in group}
             token = review_context.set(
@@ -216,10 +211,12 @@ async def _run_review(
             )
             try:
                 if gateway is not None and len(groups) > 1:
-                    owned = create_llm_gateway(group_settings)
-                group_client = BudgetClient(ObservedClient(owned) if owned is not None else client, allowance)
+                    owned = create_llm_gateway(settings.model_copy(update={"max_tokens_budget": 0}))
+                group_client = BudgetClient(
+                    ObservedClient(owned) if owned is not None else client, shared_budget
+                )
                 review_plan = await plan_review_risks(
-                    group_client, group, list(diff_map), group_settings, stats
+                    group_client, group, list(diff_map), settings, stats
                 )
                 extra = {"mcp_tools": mcp_tools} if settings.mcp_servers else {}
                 if review_plan:
@@ -229,7 +226,7 @@ async def _run_review(
                     repo,
                     group,
                     diff_map,
-                    group_settings,
+                    settings,
                     stats=stats,
                     reviewer=review_file_group,
                     resolution_files=files,
@@ -257,7 +254,7 @@ async def _run_review(
 
     async def traced_group(index: int, group: list[FileDiff]) -> tuple[list[ResolvedComment], RunStats]:
         with scope(group_id=f"group-{index}"):
-            emit("group.started", paths=[f.path for f in group], allowance=allowances[index-1])
+            emit("group.started", paths=[f.path for f in group], allowance=shared_budget.remaining)
             try:
                 result = await review_group(index, group)
             except asyncio.CancelledError:
@@ -296,21 +293,3 @@ async def _run_review(
         if comment.id not in retained:
             emit("finding.deduplicated", finding_id=comment.id, reason="cross_group_overlap")
     return report
-
-
-def _group_budgets(groups: list[list[FileDiff]], budget: int) -> list[int]:
-    """Assign a small floor then distribute every remaining token by diff weight."""
-    if not groups:
-        return []
-    budget = max(0, budget)
-    floor = min(4096, budget // (2 * len(groups)))
-    weights = [max(1, estimate_tokens([f.raw_patch for f in group])) for group in groups]
-    distributable = budget - floor * len(groups)
-    total = sum(weights)
-    shares = [floor + distributable * weight // total for weight in weights]
-    order = sorted(
-        range(len(groups)), key=lambda i: distributable * weights[i] % total, reverse=True
-    )
-    for i in order[: budget - sum(shares)]:
-        shares[i] += 1
-    return shares

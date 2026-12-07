@@ -7,6 +7,7 @@ from typing import Any
 
 from review_agent.config import Settings
 from review_agent.llm import LLMClient, LLMResponse, Messages, estimate_tokens
+from review_agent.llm.budget import BudgetClient, remaining_budget
 from review_agent.models import RunStats
 from review_agent.tracing.context import emit, scope
 
@@ -113,14 +114,17 @@ async def compress_history(
     reason = "context_hard_window" if normal_input >= hard_limit else "context_window"
     event = emit("compression.started", reason=reason, input_tokens=normal_input, history=history)
     estimate = estimate_tokens({"messages": prompt, "tools": []})
-    remaining = settings.max_tokens_budget - stats.total_tokens
+    remaining = (
+        llm.remaining
+        if isinstance(llm, BudgetClient)
+        else remaining_budget(settings.max_tokens_budget, stats.total_tokens)
+    )
     # Separate visible summary length (prompt cap <= 4096 chars) from API generation limit
     # so hidden reasoning tokens do not trigger premature finish_reason=length truncation.
-    generation_limit = min(
-        settings.max_completion_tokens,
-        settings.context_window - estimate,
-        remaining - estimate,
-    )
+    bounds = [settings.max_completion_tokens, settings.context_window - estimate]
+    if remaining is not None:
+        bounds.append(remaining - estimate)
+    generation_limit = min(bounds)
     if generation_limit < 256:
         _fail_or_soft(normal_input, hard_limit, settings.context_window, stats, tracker)
         emit(

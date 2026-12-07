@@ -13,7 +13,7 @@ from review_agent.agents.reviewer import review_file_group, review_messages, rev
 from review_agent.config import Settings
 from review_agent.diff.resolver import resolve_comment
 from review_agent.llm import LLMClient, estimate_tokens
-from review_agent.llm.budget import BudgetClient
+from review_agent.llm.budget import BudgetClient, remaining_budget
 from review_agent.models import (
     CandidateComment,
     DroppedComment,
@@ -89,7 +89,11 @@ async def review_group_session(
     rounds = 0
     for pass_id in range(1, settings.max_review_passes + 1):
         before = stats.total_tokens
-        allowance = max(0, settings.max_tokens_budget - before)
+        allowance = (
+            llm.remaining
+            if isinstance(llm, BudgetClient)
+            else remaining_budget(settings.max_tokens_budget, before)
+        )
         messages = review_messages(
             files,
             diff_map,
@@ -102,7 +106,10 @@ async def review_group_session(
             repo, diff_map, CommentCollector(), extra.get("mcp_tools")
         ).schemas()
         input_tokens = estimate_tokens({"messages": messages, "tools": tools})
-        if allowance < input_tokens + 2048 or settings.context_window < input_tokens + 2048:
+        if (
+            (allowance is not None and allowance < input_tokens + 2048)
+            or settings.context_window < input_tokens + 2048
+        ):
             with scope(pass_id=pass_id):
                 emit("pass.skipped", reason="insufficient_budget_to_start")
             stats.pass_details.append(
@@ -120,8 +127,16 @@ async def review_group_session(
         with scope(pass_id=pass_id):
             event = emit("pass.started", allowance=allowance, prior_findings=[c.id for c in kept])
             local = RunStats()
-            stage = settings.model_copy(update={"max_tokens_budget": allowance})
-            budget = BudgetClient(llm, allowance)
+            stage = (
+                settings
+                if allowance is None
+                else settings.model_copy(update={"max_tokens_budget": allowance})
+            )
+            budget = (
+                llm
+                if isinstance(llm, BudgetClient)
+                else BudgetClient(llm, 0 if allowance is None else allowance)
+            )
             options = {**extra}
             if pass_id == 1 and review_plan:
                 options["review_plan"] = review_plan

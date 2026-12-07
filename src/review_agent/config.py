@@ -26,6 +26,7 @@ from pydantic_settings import (
 from pydantic_settings.sources.utils import parse_env_vars
 
 PositiveInt = Annotated[int, Field(gt=0)]
+NonNegativeInt = Annotated[int, Field(ge=0)]
 
 
 class _SafeDotEnvSource(DotEnvSettingsSource):
@@ -97,7 +98,7 @@ class Settings(BaseSettings):
     github_token: SecretStr | None = Field(
         default=None, validation_alias=AliasChoices("GITHUB_TOKEN", "github_token"), repr=False
     )
-    max_tokens_budget: PositiveInt = 200_000
+    max_tokens_budget: NonNegativeInt = 0
     max_review_passes: PositiveInt = 2
     trace_enabled: bool = True
     trace_dir: Path = Path(".review-agent/runs")

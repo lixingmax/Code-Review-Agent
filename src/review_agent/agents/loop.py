@@ -20,7 +20,7 @@ from review_agent.llm import (
     estimate_request_tokens,
     estimate_tokens,
 )
-from review_agent.llm.budget import final_submission_scope
+from review_agent.llm.budget import BudgetClient, final_submission_scope, remaining_budget
 from review_agent.llm.types import safe_category
 from review_agent.models import RunStats
 from review_agent.tools.registry import ToolRegistry
@@ -239,21 +239,30 @@ async def run_agent_loop(
                 history = compressed
                 pacer.reset_reads()
         final_tools = registry.schemas(["submit_comment", "task_done"])
-        remaining = settings.max_tokens_budget - stats.total_tokens
+        remaining = (
+            llm.remaining
+            if isinstance(llm, BudgetClient)
+            else remaining_budget(settings.max_tokens_budget, stats.total_tokens)
+        )
         normal_input = estimate_request_tokens(history, available)
+        correction_ceiling = (
+            settings.context_window - 512
+            if remaining is None or started
+            else min(remaining, settings.context_window) - 512
+        )
         final_history = (
-            _compact_correction(
-                history, frozen, final_tools, min(remaining, settings.context_window) - 512
-            )
+            _compact_correction(history, frozen, final_tools, correction_ceiling)
             if final_correction
             else [*history, _FINAL]
         )
         final_input = estimate_request_tokens(final_history, final_tools)
-        normal_allowance = min(
+        normal_bounds = [
             settings.max_completion_tokens,
-            remaining - normal_input,
             settings.context_window - normal_input,
-        )
+        ]
+        if remaining is not None:
+            normal_bounds.append(remaining - normal_input)
+        normal_allowance = min(normal_bounds)
         compression_limited = stats.loop_stop_reason == "compression_limit"
         grace = (
             compression_limited
@@ -273,17 +282,15 @@ async def run_agent_loop(
         tools = final_tools if grace else available
         request_messages = final_history if grace else history
         input_estimate = final_input if grace else normal_input
-        bypass_budget = grace and not final_correction and started
+        bypass_budget = grace and started
         if grace:
-            output_limit = (
-                min(settings.max_completion_tokens, settings.context_window - input_estimate)
-                if bypass_budget
-                else min(
-                    settings.max_completion_tokens,
-                    remaining - input_estimate,
-                    settings.context_window - input_estimate,
-                )
-            )
+            grace_bounds = [
+                settings.max_completion_tokens,
+                settings.context_window - input_estimate,
+            ]
+            if not bypass_budget and remaining is not None:
+                grace_bounds.append(remaining - input_estimate)
+            output_limit = min(grace_bounds)
         else:
             output_limit = normal_allowance
         if output_limit < 1:

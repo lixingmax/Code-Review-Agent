@@ -129,7 +129,14 @@ async def test_pipeline_passes_risk_plan_and_charges_group_budget(
 
     monkeypatch.setattr(pipeline, "review_file_group", review)
     report = await pipeline.review_local(
-        "ignored", llm=llm, settings=Settings(enable_static_scan=False, enable_critic=False, max_review_passes=1)
+        "ignored",
+        llm=llm,
+        settings=Settings(
+            max_tokens_budget=200_000,
+            enable_static_scan=False,
+            enable_critic=False,
+            max_review_passes=1,
+        ),
     )
     assert report.stats.total_tokens == 60 and report.stats.llm_calls == 2
     assert not report.stats.errors
@@ -281,17 +288,51 @@ async def test_compact_correction_keeps_previously_compressed_evidence() -> None
     assert estimate_tokens({"messages": correction, "tools": []}) <= 4000
 
 
-@pytest.mark.parametrize("budget", [0, 1, 2, 100, 160000])
-def test_weighted_group_budgets_never_exceed_total_and_protect_floor(budget: int) -> None:
-    changed = files(3)
-    for file, tokens in zip(changed, [200, 1000, 5000], strict=True):
-        file.raw_patch = _token_text(tokens)
-    allowances = pipeline._group_budgets([[file] for file in changed], budget)
-    assert sum(allowances) == budget
-    assert min(allowances) >= min(4096, budget // 6)
-    if budget == 160000:
-        assert allowances[0] < allowances[1] < allowances[2]
-    assert pipeline._group_budgets([], budget) == []
+async def test_shared_global_budget_and_unlimited_mode_across_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    changed = files(4)
+    seen_clients: list[Any] = []
+    seen_budgets: list[int] = []
+    monkeypatch.setattr(pipeline, "_prepare", lambda *args: (object(), changed, changed, [], []))
+    monkeypatch.setattr(pipeline, "_read_rules", lambda repo: "")
+
+    async def review(
+        client: Any, repo: Any, group: Any, diffs: Any, settings: Settings, *, stats: RunStats
+    ) -> tuple[list[Any], RunStats]:
+        seen_clients.append(client)
+        seen_budgets.append(settings.max_tokens_budget)
+        stats.input_tokens += 10
+        stats.llm_calls += 1
+        return [], stats
+
+    monkeypatch.setattr(pipeline, "review_file_group", review)
+    # Unlimited (default 0): every group gets unlimited budget (0), no slicing.
+    report = await pipeline.review_local(
+        "ignored",
+        llm=FakeLLM(response("[[0],[1,2,3]]")),
+        settings=Settings(enable_static_scan=False, enable_critic=False, max_review_passes=1),
+    )
+    assert not report.stats.errors and seen_budgets == [0, 0]
+    assert seen_clients[0].shared is seen_clients[1].shared and seen_clients[0].remaining is None
+
+    # Positive global budget: groups share ONE SharedBudget pool rather than diff-sliced shares.
+    seen_clients.clear()
+    seen_budgets.clear()
+    report2 = await pipeline.review_local(
+        "ignored",
+        llm=FakeLLM(response("[[0],[1,2,3]]")),
+        settings=Settings(
+            max_tokens_budget=100_000,
+            enable_static_scan=False,
+            enable_critic=False,
+            max_review_passes=1,
+        ),
+    )
+    assert not report2.stats.errors
+    assert seen_clients[0].shared is seen_clients[1].shared
+    assert seen_clients[0].budget == 100_000
+    assert all(b > 90_000 for b in seen_budgets)
 
 
 async def test_summary_failure_preserves_history_and_charges_usage() -> None:

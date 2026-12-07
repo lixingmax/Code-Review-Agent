@@ -58,7 +58,7 @@ def local(
     base: Annotated[str, typer.Option("--base")] = "HEAD",
     head: Annotated[str | None, typer.Option("--head")] = None,
     json_out: Annotated[Path | None, typer.Option("--json-out")] = None,
-    max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=1)] = None,
+    max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=0)] = None,
     max_rounds: Annotated[int | None, typer.Option("--max-rounds", min=1)] = None,
     no_critic: Annotated[bool, typer.Option("--no-critic")] = False,
     max_review_passes: Annotated[int | None, typer.Option("--max-review-passes", min=1)] = None,
@@ -130,7 +130,7 @@ def github(
     workspace: Annotated[Path, typer.Option("--workspace", exists=True, file_okay=False)] = Path(
         "."
     ),
-    max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=1)] = None,
+    max_tokens_budget: Annotated[int | None, typer.Option("--max-tokens-budget", min=0)] = None,
     max_rounds: Annotated[int | None, typer.Option("--max-rounds", min=1)] = None,
 ) -> None:
     """Review a GitHub pull request and publish inline comments."""

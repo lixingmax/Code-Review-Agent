@@ -70,15 +70,16 @@ class LLMGateway:
         attempt = transient_failures = 0
         bypass = final_submission_bypass.get()
         while True:
-            if not bypass and (
-                self.usage.input_tokens + self.usage.output_tokens + estimate + limit
+            over_total = (
+                self._budget > 0
+                and self.usage.input_tokens + self.usage.output_tokens + estimate + limit
                 > self._budget
-                or (
-                    attempt_allowance.get() is not None
-                    and charged_input + charged_output + estimate + limit
-                    > attempt_allowance.get()
-                )
-            ):
+            )
+            over_attempt = (
+                attempt_allowance.get() is not None
+                and charged_input + charged_output + estimate + limit > attempt_allowance.get()
+            )
+            if not bypass and (over_total or over_attempt):
                 raise LLMRequestError(
                     "Insufficient budget for another model attempt.",
                     attempt,

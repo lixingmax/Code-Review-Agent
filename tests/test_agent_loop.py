@@ -213,11 +213,10 @@ async def test_grace_and_compact_low_budget_correction_require_tools() -> None:
     correction = llm.requests[-1]
     assert correction["messages"][:2] == _MESSAGES
     assert not any(m["role"] in {"assistant", "tool"} for m in correction["messages"])
-    remaining = 10000 - 30 - 7010
     assert (
         estimate_tokens({"messages": correction["messages"], "tools": correction["tools"]})
         + correction["limit"]
-        <= remaining
+        <= settings.context_window
     )
     assert "return value.name" in json.dumps(correction["messages"])
     assert estimate_tokens(llm.requests[1]["messages"]) > estimate_tokens(correction["messages"])
@@ -346,7 +345,9 @@ async def test_final_correction_model_failure_is_accounted_and_preserves_finding
 
 
 @pytest.mark.parametrize("exhausted", ["tokens", "context"])
-async def test_final_correction_cannot_exceed_remaining_budget(exhausted: str) -> None:
+async def test_final_correction_bypasses_token_budget_while_respecting_context_window(
+    exhausted: str,
+) -> None:
     registry, _, reads = _tools()
     bad = LLMResponse(
         content="x" * 40000 if exhausted == "context" else "Not finished",
@@ -364,15 +365,8 @@ async def test_final_correction_cannot_exceed_remaining_budget(exhausted: str) -
         context_window=3000 if exhausted == "context" else 64000,
     )
     stats = await run_agent_loop(llm, registry, _MESSAGES, settings)
-    assert len(llm.requests) == (2 if exhausted == "tokens" else 3) and reads == ["ok"]
-    assert stats.total_tokens <= settings.max_tokens_budget
-    if exhausted == "tokens":
-        assert any(
-            "Insufficient token/context budget for final submission correction" in error
-            for error in stats.errors
-        )
-    else:
-        assert not stats.errors  # Bulky failed response no longer blocks compact recovery.
+    assert len(llm.requests) == 3 and reads == ["ok"] and not stats.errors
+    assert stats.loop_stop_reason == "tool_round_limit"
 
 
 @pytest.mark.parametrize("normal", [False, True])

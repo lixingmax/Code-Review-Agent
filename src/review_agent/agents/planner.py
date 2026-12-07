@@ -7,6 +7,7 @@ from review_agent.agents.loop import record_usage
 from review_agent.agents.reviewer import format_review_files
 from review_agent.config import Settings
 from review_agent.llm import LLMClient, estimate_tokens
+from review_agent.llm.budget import BudgetClient, remaining_budget
 from review_agent.models import FileDiff, RunStats
 from review_agent.tracing.context import emit, scope
 
@@ -41,13 +42,15 @@ async def plan_review_risks(
         {"role": "user", "content": format_review_files(group_files, all_changed_paths)},
     ]
     estimate = estimate_tokens({"messages": messages, "tools": []})
-    remaining = settings.max_tokens_budget - stats.total_tokens
-    limit = min(
-        2048,
-        settings.max_completion_tokens,
-        settings.context_window - estimate,
-        remaining - estimate,
+    remaining = (
+        llm.remaining
+        if isinstance(llm, BudgetClient)
+        else remaining_budget(settings.max_tokens_budget, stats.total_tokens)
     )
+    bounds = [2048, settings.max_completion_tokens, settings.context_window - estimate]
+    if remaining is not None:
+        bounds.append(remaining - estimate)
+    limit = min(bounds)
     if limit < 128:
         emit("plan.skipped", reason="insufficient_budget_or_context")
         logger.info("PLAN_TASK skipped: insufficient budget or context")
@@ -115,11 +118,15 @@ async def plan_groups(
         },
     ]
     estimate = estimate_tokens({"messages": messages, "tools": []})
-    limit = min(
-        1024,
-        settings.context_window - estimate,
-        (settings.max_tokens_budget - stats.total_tokens) - estimate,
+    remaining = (
+        llm.remaining
+        if isinstance(llm, BudgetClient)
+        else remaining_budget(settings.max_tokens_budget, stats.total_tokens)
     )
+    bounds = [1024, settings.context_window - estimate]
+    if remaining is not None:
+        bounds.append(remaining - estimate)
+    limit = min(bounds)
     if limit < 1:
         logger.warning("Planner skipped: insufficient context or token budget")
         return _guard(fallback, files, settings.context_window)

@@ -252,7 +252,7 @@ async def test_critic_failure_is_fail_open_and_still_charged(
     assert "keeping findings" in caplog.text and "secret error" not in caplog.text
 
 
-async def test_empty_unresolved_missing_source_and_tiny_budget_skip_calls() -> None:
+async def test_empty_unresolved_missing_source_and_tiny_context_skip_calls() -> None:
     llm = FakeLLM()
     assert await review_comments(llm, [], [], Settings(), stats=RunStats()) == ([], [])
     candidate = comment(start=None)
@@ -266,10 +266,26 @@ async def test_empty_unresolved_missing_source_and_tiny_budget_skip_calls() -> N
         [comment()],
         [],
     )
+    # Tiny context window skips Critic safely (fail-open).
     await review_comments(
-        llm, [comment()], [source()], Settings(max_tokens_budget=1), stats=RunStats()
+        llm, [comment()], [source()], Settings(context_window=100), stats=RunStats()
     )
     assert not llm.requests
+
+    # Exhausted token budget does NOT skip Critic (runs via final_submission_scope).
+    from review_agent.llm.budget import BudgetClient
+
+    approving = FakeLLM(LLMResponse(tool_calls=[ToolCall("approve_all_comments", "{}")]))
+    exhausted_client = BudgetClient(approving, budget=1)
+    exhausted_client.spent = 100
+    kept, dropped = await review_comments(
+        exhausted_client,
+        [comment()],
+        [source()],
+        Settings(max_tokens_budget=1),
+        stats=RunStats(input_tokens=100),
+    )
+    assert len(approving.requests) == 1 and len(kept) == 1 and not dropped
 
 
 async def test_duplicate_ids_do_not_remove_multiple_findings() -> None:

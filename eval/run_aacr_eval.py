@@ -233,8 +233,8 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
         if args.max_review_passes < 1:
             raise ValueError("Review passes must be positive")
         settings.max_review_passes = args.max_review_passes
-    if args.max_tokens_budget < 1 or args.max_rounds < 1:
-        raise ValueError("Budget and rounds must be positive")
+    if args.max_tokens_budget < 0 or args.max_rounds < 1:
+        raise ValueError("Budget must be non-negative (0=unlimited) and rounds must be positive")
     settings.mcp_servers = {}  # Fixed benchmark: no external or private tool context.
     settings.enable_critic = True
     settings.enable_static_scan = True
@@ -310,7 +310,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=["baseline", "full"], default="full")
     parser.add_argument("--output", type=Path, default=ROOT / "eval/outputs/comparison")
     parser.add_argument("--cache", type=Path, default=ROOT / "eval/outputs/repos")
-    parser.add_argument("--max-tokens-budget", type=int, default=200000)
+    parser.add_argument("--max-tokens-budget", type=int, default=0)
     parser.add_argument("--max-rounds", type=int, default=12)
     parser.add_argument("--max-review-passes", type=int, default=None)
     args = parser.parse_args()

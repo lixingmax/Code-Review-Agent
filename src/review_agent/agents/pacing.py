@@ -147,19 +147,20 @@ class LoopPacer:
     ) -> str:
         """Emit a calm status line only when an actionable signal is active."""
         remaining = max(0, max_rounds - rounds)
-        pct = min(100, int(total_tokens * 100 / max(1, budget)))
+        pct = min(100, int(total_tokens * 100 / budget)) if budget > 0 else None
         uninspected = self.uninspected_files()
-        low_budget_or_rounds = remaining <= 3 or pct >= 75
+        low_budget_or_rounds = remaining <= 3 or (pct is not None and pct >= 75)
         empty_nudge = self.consecutive_empty_rounds == self.max_empty_rounds - 1
         if not (uninspected or low_budget_or_rounds or empty_nudge):
             return ""
         parts = [f"round {rounds}/{max_rounds}"]
         if remaining <= 3:
             parts.append(f"{remaining} exploration round(s) left")
-        parts.append(f"budget used {pct}%")
+        if pct is not None:
+            parts.append(f"budget used {pct}%")
         line = "; ".join(parts)
         extras: list[str] = []
-        if remaining <= 2 or pct >= 80:
+        if remaining <= 2 or (pct is not None and pct >= 80):
             extras.append("Prioritize remaining key checks and prepare to wrap up.")
         if uninspected:
             preview = ", ".join(uninspected[:5])

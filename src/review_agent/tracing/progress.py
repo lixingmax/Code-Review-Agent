@@ -85,7 +85,9 @@ def live_progress(write: Callable[[str], None] | None = None) -> Iterator[None]:
             pass_tokens[key] = 0
             prior = len(payload.get("prior_findings") or [])
             extra = f", prior={prior}" if prior else ""
-            emit_line(f"{tag} Pass started (budget={payload.get('allowance', 0):,} tok{extra})")
+            allowance = payload.get("allowance")
+            budget_text = "unlimited" if not allowance else f"{allowance:,} tok"
+            emit_line(f"{tag} Pass started (budget={budget_text}{extra})")
         elif kind == "llm.attempt.finished" and payload.get("status") != "success":
             emit_line(
                 f"{tag} LLM attempt #{payload.get('attempt', 1)} {payload.get('status')} "
