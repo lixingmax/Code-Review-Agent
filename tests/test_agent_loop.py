@@ -897,13 +897,13 @@ async def test_compression_accepts_reasoning_history_without_error_log_leak(fail
     for _ in range(4):
         call = _call("file_read",path="app.py")
         history.extend([LLMResponse(tool_calls=[call],reasoning_content=reasoning).to_message(),
-                        {"role":"tool","tool_call_id":call.id,"content":"source evidence"}])
+                        {"role":"tool","tool_call_id":call.id,"content":_token_text(1800)}])
     original = deepcopy(history)
     result = TimeoutError("OFFLINE_REASONING_SENTINEL") if failed else LLMResponse(content="paths reviewed; pending caller",input_tokens=10,output_tokens=5)
     llm = FakeLLM(result)
     compact = await compress_history(llm,history,[],Settings(context_window=8000,max_tokens_budget=60000),RunStats())
     summarized = json.loads(llm.requests[0]["messages"][1]["content"])["interactions"]
-    assert summarized[0]["reasoning_content"] == reasoning
+    assert "reasoning_content" not in summarized[0]
     assert history == original
     assert compact == history if failed else len(compact) < len(history)
     assert "OFFLINE_REASONING_SENTINEL" not in caplog.text

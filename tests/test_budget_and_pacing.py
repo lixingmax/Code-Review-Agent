@@ -562,5 +562,41 @@ async def test_loop_and_budget_client_ignore_historical_reasoning_in_budget_pref
     )
 
 
+async def test_compression_ignores_reasoning_and_keeps_recent_rounds_within_window() -> None:
+    # 1. Heavy replay reasoning_content must NOT prematurely trigger 70% window compression.
+    history: list[dict[str, Any]] = deepcopy(_MESSAGES)
+    for i in range(4):
+        call = _call("file_read", path=f"f{i}.py")
+        history.extend(
+            [
+                LLMResponse(tool_calls=[call], reasoning_content=_token_text(3000)).to_message(),
+                {"role": "tool", "tool_call_id": call.id, "content": f"short result {i}"},
+            ]
+        )
+    never_called = ScriptedLLM()
+    result = await compress_history(
+        never_called, history, [], Settings(context_window=12000), RunStats()
+    )
+    assert result is history and not never_called.requests
+
+    # 2. When visible tool output genuinely exceeds 70%, keep more than 2 rounds if they fit 40%.
+    visible_history: list[dict[str, Any]] = deepcopy(_MESSAGES)
+    for i in range(8):
+        call = _call("file_read", path=f"f{i}.py")
+        visible_history.extend(
+            [
+                LLMResponse(tool_calls=[call]).to_message(),
+                {"role": "tool", "tool_call_id": call.id, "content": _token_text(1100)},
+            ]
+        )
+    summarizer = ScriptedLLM(LLMResponse(content="summary of oldest rounds", input_tokens=50, output_tokens=20))
+    compact = await compress_history(
+        summarizer, visible_history, [], Settings(context_window=12000), RunStats()
+    )
+    kept_assistants = [m for m in compact[2:] if m.get("role") == "assistant"]
+    assert len(kept_assistants) >= 3 and len(compact) < len(visible_history)
+
+
+
 
 
