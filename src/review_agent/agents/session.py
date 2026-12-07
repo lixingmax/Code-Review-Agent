@@ -189,8 +189,9 @@ async def review_group_session(
             stats.warnings.extend(local.warnings)
             rounds += local.group_rounds.get("group-1", 0)
             stats.group_rounds["group-1"] = rounds
-            reason = "failed" if local.errors else local.loop_stop_reason
-            if reason == "task_done":
+            loop_reason = "failed" if local.errors else local.loop_stop_reason
+            reason = loop_reason
+            if loop_reason in {"task_done", "tool_round_limit"}:
                 reason = (
                     "no_new_findings"
                     if not added
@@ -199,6 +200,7 @@ async def review_group_session(
             detail = {
                 "pass_id": pass_id,
                 "reason": reason,
+                "loop_stop_reason": loop_reason,
                 "new_findings": added,
                 "rounds": local.group_rounds.get("group-1", 0),
                 "tokens": stats.total_tokens - before,

@@ -73,7 +73,7 @@ async def test_two_passes_drop_plan_feed_kept_only_and_filter_incrementally(
     assert [d["reason"] for d in result.pass_details] == ["continue", "no_new_findings"]
 
 
-@pytest.mark.parametrize("stop", ["tool_round_limit", "budget_limit", "failed", "empty"])
+@pytest.mark.parametrize("stop", ["budget_limit", "compression_limit", "empty_round_limit", "failed", "empty"])
 async def test_no_followup_after_limits_failure_or_no_new_findings(stop: str) -> None:
     calls = []
 
@@ -96,6 +96,33 @@ async def test_no_followup_after_limits_failure_or_no_new_findings(stop: str) ->
     )
     assert len(calls) == 1 and len(kept) == int(stop != "empty")
     assert bool(stats.errors) == (stop == "failed")
+
+
+async def test_clean_tool_round_limit_grace_completion_allows_second_pass() -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def review(*args: Any, stats: RunStats, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        stats.loop_stop_reason = "tool_round_limit" if len(calls) == 1 else "task_done"
+        return ([comment("first")] if len(calls) == 1 else []), stats
+
+    files = changed()
+    kept, _, stats = await session.review_group_session(
+        object(),
+        object(),
+        files,
+        {f.path: f for f in files},
+        Settings(enable_critic=False, max_review_passes=2),
+        stats=RunStats(),
+        review_plan="initial plan",
+        reviewer=review,
+    )
+    assert len(calls) == 2 and len(kept) == 1 and not stats.errors
+    assert calls[0]["review_plan"] == "initial plan" and "review_plan" not in calls[1]
+    assert calls[1]["prior_findings"][0].id == "first"
+    assert stats.pass_details[0]["reason"] == "continue"
+    assert stats.pass_details[0]["loop_stop_reason"] == "tool_round_limit"
+    assert stats.pass_details[1]["reason"] == "no_new_findings"
 
 
 async def test_real_reviewer_fresh_messages_and_cancellation() -> None:

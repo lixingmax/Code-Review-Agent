@@ -95,9 +95,8 @@ class LoopPacer:
             prefix = arguments.get("path_prefix")
             if isinstance(prefix, str) and prefix.strip():
                 clean = _normalize(prefix)
-                for candidate in self.review_paths:
-                    if candidate == clean or candidate.startswith(clean.rstrip("/") + "/"):
-                        self._inspected.add(candidate)
+                if clean in self.review_paths:
+                    self._inspected.add(clean)
         elif tool_name == "submit_comment":
             comments = arguments.get("comments")
             if isinstance(comments, Sequence) and not isinstance(comments, (str, bytes)):

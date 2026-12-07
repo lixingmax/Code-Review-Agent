@@ -240,22 +240,29 @@ async def test_compression_uses_full_completion_limit_and_fails_soft_below_hard_
 
 
 async def test_calm_progress_tracks_uninspected_files_and_preserves_cache_prefix() -> None:
-    registry, collector, _ = _make_registry()
+    registry, collector, _ = _make_registry(search_results=[[{"path": "pkg/a.py", "line": 1, "text": "x"}]])
     llm = ScriptedLLM(
-        LLMResponse(tool_calls=[_call("file_read", path="a.py", start_line=1, end_line=20)], input_tokens=500, output_tokens=100),
-        LLMResponse(tool_calls=[_call("file_read", path="b.py", start_line=1, end_line=20)], input_tokens=600, output_tokens=100),
+        LLMResponse(
+            tool_calls=[
+                _call("file_read", path="pkg/a.py", start_line=1, end_line=20),
+                _call("code_search", query="x", path_prefix="pkg"),
+            ],
+            input_tokens=500,
+            output_tokens=100,
+        ),
+        LLMResponse(tool_calls=[_call("file_read", path="pkg/b.py", start_line=1, end_line=20)], input_tokens=600, output_tokens=100),
         LLMResponse(tool_calls=[_call("task_done", summary="done")], input_tokens=700, output_tokens=50),
     )
     settings = Settings(max_rounds=4, max_tokens_budget=10000)
     stats = await run_agent_loop(
-        llm, registry, _MESSAGES, settings, review_paths=["a.py", "b.py"]
+        llm, registry, _MESSAGES, settings, review_paths=["pkg/a.py", "pkg/b.py"]
     )
     assert not stats.errors and collector.done
-    # Round 1 tool output has calm progress and mentions uninspected b.py.
+    # Round 1 directory search must NOT mark pkg/b.py inspected.
     round1_tool = llm.requests[1]["messages"][-1]["content"]
     assert "[Review progress: round 1/4;" in round1_tool
-    assert "Uninspected review files: b.py." in round1_tool
-    # Round 2 is 2 rounds from cap (2/4 -> 2 left): calm wrap-up reminder, b.py now inspected.
+    assert "Uninspected review files: pkg/b.py." in round1_tool
+    # Round 2 is 2 rounds from cap (2/4 -> 2 left): calm wrap-up reminder, pkg/b.py now inspected.
     round2_tool = llm.requests[2]["messages"][-1]["content"]
     assert "round 2/4; 2 exploration round(s) left" in round2_tool
     assert "Uninspected review files" not in round2_tool
