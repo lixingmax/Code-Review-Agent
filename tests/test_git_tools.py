@@ -500,3 +500,45 @@ def test_worktree_regex_batches_and_private_records_are_inaccessible(history: tu
     assert len(greps) < 10 and any(len(args)>20 for args in greps)
     with pytest.raises(PermissionError): repo.file_read(".review-agent/runs/events.jsonl")
     with pytest.raises(PermissionError): repo.file_read("private-records/events.jsonl")
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_code_search_case_insensitive_and_file_patterns_security(
+    history: tuple[Path, str, str], workspace: bool
+) -> None:
+    root, old, new = history
+    repo = GitRepo(root, old, None if workspace else new)
+    # Default is case-insensitive.
+    hits = repo.code_search("GREET()")
+    assert {m["path"] for m in hits} == {"caller.py", "src/inner.py"}
+    # Explicit case_sensitive=True narrows to exact case.
+    assert repo.code_search("GREET()", case_sensitive=True) == []
+    # Include and exclude file_patterns.
+    assert [m["path"] for m in repo.code_search("greet()", file_patterns=["src/"])] == [
+        "src/inner.py"
+    ]
+    assert [
+        m["path"] for m in repo.code_search("greet()", file_patterns=[":(exclude)src/"])
+    ] == ["caller.py"]
+    assert [
+        m["path"] for m in repo.code_search("greet()", file_patterns=["*.py", "!*inner*"])
+    ] == ["caller.py"]
+    # file_patterns can never bypass sensitive-file blocking or escape repo.
+    assert repo.code_search("SECRET_SENTINEL", file_patterns=[".env", "*"]) == []
+    for bad in ["../outside", "/etc/passwd", ":(top)app.py", "C:/Windows"]:
+        with pytest.raises(ValueError):
+            repo.code_search("greet", file_patterns=[bad])
+
+
+async def test_builtin_code_search_returns_compact_grouped_text(
+    history: tuple[Path, str, str],
+) -> None:
+    registry, _ = _builtins(history)
+    output = await registry.execute(
+        "code_search", {"query": "GREET()", "file_patterns": ["src/"]}
+    )
+    assert output.startswith("File: src/inner.py\n1|greet()")
+    assert not output.lstrip().startswith("[")
+    empty = await registry.execute("code_search", {"query": "DOES_NOT_EXIST_ANYWHERE"})
+    assert empty == "No matches found."
+

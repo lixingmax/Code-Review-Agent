@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -57,6 +58,54 @@ def _batches(paths: list[str]) -> list[list[str]]:
         batches[-1].append(path)
         size += cost
     return [batch for batch in batches if batch]
+
+
+def _parse_patterns(patterns: Sequence[str] | None) -> tuple[list[str], list[str]]:
+    if not patterns:
+        return [], []
+    if len(patterns) > 20:
+        raise ValueError("at most 20 file_patterns are supported")
+    includes: list[str] = []
+    excludes: list[str] = []
+    for raw in patterns:
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > 256:
+            raise ValueError("file_patterns entries must be non-empty strings")
+        if any(ord(c) < 32 for c in raw):
+            raise ValueError("invalid control character in file_patterns")
+        exclude = False
+        pattern = raw.strip()
+        if pattern.startswith(":(exclude)"):
+            exclude, pattern = True, pattern.removeprefix(":(exclude)")
+        elif pattern.startswith("!"):
+            exclude, pattern = True, pattern[1:]
+        pattern = pattern.replace("\\", "/")
+        while pattern.startswith("./"):
+            pattern = pattern[2:]
+        if not pattern or ":" in pattern or pattern.startswith("/") or ".." in pattern.split("/"):
+            raise ValueError("file_patterns must stay within the repository")
+        (excludes if exclude else includes).append(pattern)
+    return includes, excludes
+
+
+def _match_pattern(path: str, pattern: str) -> bool:
+    if pattern.endswith("/"):
+        prefix = pattern.rstrip("/")
+        return path == prefix or path.startswith(prefix + "/")
+    if "/" not in pattern:
+        return fnmatch.fnmatchcase(PurePosixPath(path).name, pattern) or fnmatch.fnmatchcase(
+            path, pattern
+        )
+    if fnmatch.fnmatchcase(path, pattern):
+        return True
+    if "**/" in pattern:
+        return fnmatch.fnmatchcase(path, pattern.replace("**/", ""))
+    return False
+
+
+def _matches_patterns(path: str, includes: list[str], excludes: list[str]) -> bool:
+    if includes and not any(_match_pattern(path, pat) for pat in includes):
+        return False
+    return not any(_match_pattern(path, pat) for pat in excludes)
 
 
 class GitRepo:
@@ -231,30 +280,49 @@ class GitRepo:
         path_prefix: str | None = None,
         side: Side = "new",
         mode: SearchMode = "literal",
+        *,
+        case_sensitive: bool = False,
+        file_patterns: Sequence[str] | None = None,
     ) -> list[dict[str, str | int]]:
         if not query or len(query) > 2000 or "\0" in query or "\n" in query or "\r" in query:
             raise ValueError("query must be non-empty single-line text")
         if mode not in {"literal", "regex"}:
             raise ValueError("mode must be literal or regex")
         prefix = self.check_path(path_prefix) if path_prefix is not None else None
+        includes, excludes = _parse_patterns(file_patterns)
         deadline = time.monotonic() + 10
         if mode == "regex":
+            validate_args = ["grep", "-E"]
+            if not case_sensitive:
+                validate_args.append("-i")
+            validate_args += [
+                "-e",
+                query,
+                self._ref(side),
+                "--",
+                ":(literal)__review_agent_validate_regex__",
+            ]
             try:
-                self._run(["grep", "-E", "-e", query, self._ref(side), "--",
-                           ":(literal)__review_agent_validate_regex__"],
-                          no_match_ok=True, timeout=_remaining(deadline))
+                self._run(validate_args, no_match_ok=True, timeout=_remaining(deadline))
             except RuntimeError as exc:
-                if not any(word in str(exc).lower() for word in ("invalid", "unmatched", "regular expression", "repetition")):
+                if not any(
+                    word in str(exc).lower()
+                    for word in ("invalid", "unmatched", "regular expression", "repetition")
+                ):
                     raise
-                raise SearchError("Invalid Git ERE expression or unsupported regex; "
-                                  "check unmatched brackets/grouping or repetition, or use mode=literal.") from None
+                raise SearchError(
+                    "Invalid Git ERE expression or unsupported regex; "
+                    "check unmatched brackets/grouping or repetition, or use mode=literal."
+                ) from None
         paths = [
             p
             for p in self._paths(side, deadline)
-            if prefix is None or p == prefix or p.startswith(prefix + "/")
+            if (prefix is None or p == prefix or p.startswith(prefix + "/"))
+            and _matches_patterns(p, includes, excludes)
         ]
         matches: list[dict[str, str | int]] = []
         local = self.head_ref is None and side == "new"
+        needle = query if case_sensitive else query.casefold()
         for batch in [[path] for path in paths] if local and mode == "literal" else _batches(paths):
             _remaining(deadline)
             if local and mode == "literal":
@@ -266,10 +334,12 @@ class GitRepo:
                 rows = [
                     (path, n, text)
                     for n, text in enumerate(content.split("\n"), 1)
-                    if query in text
+                    if needle in (text if case_sensitive else text.casefold())
                 ]
             else:
                 args = ["-E" if arg == "-F" and mode == "regex" else arg for arg in _GREP_ARGS]
+                if not case_sensitive:
+                    args.append("-i")
                 if local:
                     # Resolve and validate each candidate before --no-index reads it.
                     for path in batch:
@@ -280,10 +350,14 @@ class GitRepo:
                 try:
                     output = self._run(args, no_match_ok=True, timeout=_remaining(deadline))
                 except RuntimeError as exc:
-                    if mode == "regex" and any(word in str(exc).lower() for word in
-                                               ("invalid", "unmatched", "regular expression")):
-                        raise SearchError("Invalid Git ERE expression; correct grouping/escaping "
-                                          "or use mode=literal.") from None
+                    if mode == "regex" and any(
+                        word in str(exc).lower()
+                        for word in ("invalid", "unmatched", "regular expression")
+                    ):
+                        raise SearchError(
+                            "Invalid Git ERE expression; correct grouping/escaping "
+                            "or use mode=literal."
+                        ) from None
                     raise
                 rows = []
                 for line in output.split("\n"):

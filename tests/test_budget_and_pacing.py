@@ -494,3 +494,15 @@ async def test_duplicate_read_cache_resets_after_compression() -> None:
     assert not stats.errors and collector.done and llm.compressed
     assert [item[0] for item in reads].count("f1.py") == 2
 
+
+def test_pacer_treats_compact_no_matches_as_empty_search() -> None:
+    from review_agent.agents.pacing import LoopPacer
+
+    assert not LoopPacer.is_useful_result(
+        "code_search", "No matches found.", failed=False, deduplicated=False
+    )
+    assert LoopPacer.is_useful_result(
+        "code_search", "File: a.py\n1|x = 1", failed=False, deduplicated=False
+    )
+
+

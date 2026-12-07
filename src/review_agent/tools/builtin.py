@@ -19,7 +19,7 @@ class _Args(BaseModel):
 class _ReadArgs(_Args):
     path: RepoPath
     start_line: Annotated[int, Field(ge=1)] = 1
-    end_line: Annotated[int, Field(ge=1)] = 300
+    end_line: Annotated[int, Field(ge=1)] = 200
     side: Side = "new"
 
     @model_validator(mode="after")
@@ -33,6 +33,8 @@ class _SearchArgs(_Args):
     mode: SearchMode = "literal"
     query: str = Field(min_length=1, max_length=2000)
     path_prefix: RepoPath | None = None
+    file_patterns: list[str] | None = Field(default=None, max_length=20)
+    case_sensitive: bool = False
     side: Side = "new"
 
 
@@ -60,6 +62,19 @@ class CommentCollector:
     summary: str = ""
 
 
+def _format_search_results(matches: list[dict[str, str | int]]) -> str:
+    if not matches:
+        return "No matches found."
+    grouped: dict[str, list[tuple[int, str]]] = {}
+    for item in matches:
+        grouped.setdefault(str(item["path"]), []).append((int(item["line"]), str(item["text"])))
+    blocks = [
+        f"File: {path}\n" + "\n".join(f"{line}|{text}" for line, text in rows)
+        for path, rows in grouped.items()
+    ]
+    return bounded_text("\n\n".join(blocks))
+
+
 def register_builtin_tools(
     registry: ToolRegistry,
     repo: GitRepo,
@@ -71,9 +86,16 @@ def register_builtin_tools(
     def read(args: _ReadArgs) -> str:
         return repo.file_read(args.path, args.start_line, args.end_line, args.side)
 
-    def search(args: _SearchArgs) -> list[dict[str, str | int]]:
-        return (repo.code_search(args.query, args.path_prefix, args.side, args.mode)
-                if args.mode != "literal" else repo.code_search(args.query, args.path_prefix, args.side))
+    def search(args: _SearchArgs) -> str:
+        matches = repo.code_search(
+            args.query,
+            args.path_prefix,
+            args.side,
+            args.mode,
+            case_sensitive=args.case_sensitive,
+            file_patterns=args.file_patterns,
+        )
+        return _format_search_results(matches)
 
     def find(args: _FindArgs) -> list[str]:
         return repo.file_find(args.pattern, args.side)
@@ -103,13 +125,23 @@ def register_builtin_tools(
     definitions = [
         (
             "file_read",
-            "Read old/new source: at most 300 lines, 2000 characters per line, 64 KiB.",
+            (
+                "Read safe old/new source by line range (default 1-200, max 300 lines per call, "
+                "64 KiB). Use diff hunk headers '@@ -x,y +m,n @@' to read focused windows "
+                "(e.g. m-50 to m+n+50) instead of reading whole files."
+            ),
             _ReadArgs,
             read,
         ),
         (
             "code_search",
-            "Search safe old/new source, at most 50 matches. mode=literal (default) matches plain text; mode=regex uses Git ERE, e.g. class .*Vertex. Invalid regex needs correction or mode=literal.",
+            (
+                "Search safe old/new source (at most 50 matches), returned grouped by file as "
+                "'File: <path>\\n<line>|<text>'. Default is case-insensitive literal text "
+                "(case_sensitive=false, mode=literal); set mode=regex for Git ERE "
+                "(e.g. 'class .*Vertex' or 'get_result\\(|_get_result\\('). Use file_patterns "
+                "to narrow or exclude paths (e.g. ['src/', ':(exclude)*test*'])."
+            ),
             _SearchArgs,
             search,
         ),
@@ -122,11 +154,24 @@ def register_builtin_tools(
         ),
         (
             "submit_comment",
-            "Record candidate findings using existing_code; never provide line numbers.",
+            (
+                "Submit candidate findings immediately once verified. Quote exact consecutive "
+                "code lines from the diff/file in existing_code so deterministic line matching "
+                "can pinpoint the exact lines; never supply line numbers. Include concrete bugs, "
+                "dead/ineffective logic, broken cleanup, missing imports, performance or security issues."
+            ),
             _SubmitArgs,
             submit,
         ),
-        ("task_done", "Finish this group's review with a short summary.", _DoneArgs, done),
+        (
+            "task_done",
+            (
+                "Call this tool promptly to finish the review once every file in <review_files> "
+                "has been checked and all confirmed findings have been submitted (or if none exist)."
+            ),
+            _DoneArgs,
+            done,
+        ),
     ]
     for name, description, parameters, handler in definitions:
         registry.register(name, description, parameters, handler, builtin=True)

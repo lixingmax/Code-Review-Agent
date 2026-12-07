@@ -19,7 +19,7 @@ def _read_key(arguments: Mapping[str, Any]) -> tuple[str, str, int, int] | None:
         return None
     side = arguments.get("side", "new")
     start = arguments.get("start_line", 1)
-    end = arguments.get("end_line", 300)
+    end = arguments.get("end_line", 200)
     if (
         not isinstance(side, str)
         or type(start) is not int
@@ -116,6 +116,8 @@ class LoopPacer:
         if not stripped:
             return False
         if tool_name in {"code_search", "file_find"}:
+            if stripped.casefold() == "no matches found.":
+                return False
             try:
                 parsed = json.loads(stripped)
             except json.JSONDecodeError:
