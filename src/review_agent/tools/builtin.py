@@ -84,7 +84,7 @@ def register_builtin_tools(
     diff_map = {path.replace("\\", "/"): diff for path, diff in diffs.items()}
 
     def read(args: _ReadArgs) -> str:
-        return repo.file_read(args.path, args.start_line, args.end_line, args.side)
+        return repo.file_read_with_meta(args.path, args.start_line, args.end_line, args.side)
 
     def search(args: _SearchArgs) -> str:
         matches = repo.code_search(
@@ -145,7 +145,15 @@ def register_builtin_tools(
             _SearchArgs,
             search,
         ),
-        ("file_find", "Find safe old/new files by glob, at most 100 paths.", _FindArgs, find),
+        (
+            "file_find",
+            (
+                "Find safe old/new files by case-insensitive filename keyword (e.g. 'vertex' or "
+                "'graph/vertex') or glob pattern (e.g. '*_test.py'), at most 100 paths."
+            ),
+            _FindArgs,
+            find,
+        ),
         (
             "file_read_diff",
             "Read a file's in-memory diff; sensitive and binary files are blocked.",

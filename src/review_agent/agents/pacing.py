@@ -145,23 +145,27 @@ class LoopPacer:
         total_tokens: int,
         budget: int,
     ) -> str:
-        """Build one calm status line appended to the latest round's final tool message."""
+        """Emit a calm status line only when an actionable signal is active."""
         remaining = max(0, max_rounds - rounds)
         pct = min(100, int(total_tokens * 100 / max(1, budget)))
+        uninspected = self.uninspected_files()
+        low_budget_or_rounds = remaining <= 3 or pct >= 75
+        empty_nudge = self.consecutive_empty_rounds == self.max_empty_rounds - 1
+        if not (uninspected or low_budget_or_rounds or empty_nudge):
+            return ""
         parts = [f"round {rounds}/{max_rounds}"]
-        if remaining <= 2:
+        if remaining <= 3:
             parts.append(f"{remaining} exploration round(s) left")
         parts.append(f"budget used {pct}%")
         line = "; ".join(parts)
         extras: list[str] = []
         if remaining <= 2 or pct >= 80:
             extras.append("Prioritize remaining key checks and prepare to wrap up.")
-        uninspected = self.uninspected_files()
         if uninspected:
             preview = ", ".join(uninspected[:5])
-            suffix = f" (+{len(uninspected) - 5} more)" if len(uninspected) > 5 else ""
+            suffix = f" (+{len(uninspected) - 5} more)" if len(uninspected) - 5 > 0 else ""
             extras.append(f"Uninspected review files: {preview}{suffix}.")
-        if self.consecutive_empty_rounds == self.max_empty_rounds - 1:
+        if empty_nudge:
             extras.append(
                 "No new evidence in the last 2 rounds; try a different query/mode "
                 "(mode=regex or mode=literal) or wrap up with current evidence."

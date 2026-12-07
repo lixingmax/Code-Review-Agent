@@ -261,18 +261,53 @@ class GitRepo:
             )
         )
 
+    def file_read_with_meta(
+        self, path: str, start_line: int = 1, end_line: int = 200, side: Side = "new"
+    ) -> str:
+        """Read lines with compact total-line and truncation metadata for tool output."""
+        if start_line < 1 or end_line < start_line:
+            raise ValueError("invalid line range")
+        clean = self.check_path(path)
+        lines = self._read(clean, side).split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        total = len(lines)
+        capped_end = min(end_line, start_line + 299)
+        actual_end = min(capped_end, total)
+        truncated = capped_end < min(end_line, total)
+        body = "\n".join(
+            f"{number}: {lines[number - 1].rstrip(chr(13))[:2000]}"
+            for number in range(start_line, actual_end + 1)
+        )
+        range_label = f"{start_line}-{actual_end}" if actual_end >= start_line else "empty"
+        header = (
+            f"File: {clean} (Total lines: {total})\n"
+            f"LINE_RANGE: {range_label} | TRUNCATED: {str(truncated).lower()}"
+        )
+        return bounded_text(f"{header}\n{body}" if body else header)
+
     def file_find(self, pattern: str, side: Side = "new") -> list[str]:
         if not pattern or ":" in pattern or any(ord(c) < 32 for c in pattern):
             raise ValueError("invalid file pattern")
         pattern = pattern.replace("\\", "/")
         if pattern.startswith("/") or ".." in pattern.split("/"):
             raise ValueError("file pattern must stay in the repository")
-        return [
-            path
-            for path in self._paths(side, time.monotonic() + 10)
-            if fnmatch.fnmatchcase(path, pattern)
-            or (pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:]))
-        ][:100]
+        has_glob = any(ch in pattern for ch in "*?[")
+        lowered = pattern.casefold()
+        matches: list[str] = []
+        for path in self._paths(side, time.monotonic() + 10):
+            if has_glob:
+                hit = fnmatch.fnmatchcase(path.casefold(), lowered) or (
+                    lowered.startswith("**/") and fnmatch.fnmatchcase(path.casefold(), lowered[3:])
+                )
+            else:
+                target = path.casefold() if "/" in lowered else PurePosixPath(path).name.casefold()
+                hit = lowered in target
+            if hit:
+                matches.append(path)
+                if len(matches) == 100:
+                    break
+        return matches
 
     def code_search(
         self,

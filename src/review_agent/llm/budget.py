@@ -6,7 +6,13 @@ from contextvars import ContextVar
 from typing import Any
 
 from review_agent.llm.base import LLMClient
-from review_agent.llm.types import LLMRequestError, LLMResponse, Messages, estimate_tokens
+from review_agent.llm.types import (
+    LLMRequestError,
+    LLMResponse,
+    Messages,
+    estimate_request_tokens,
+    estimate_tokens,
+)
 
 attempt_allowance: ContextVar[int | None] = ContextVar("attempt_allowance", default=None)
 final_submission_bypass: ContextVar[bool] = ContextVar("final_submission_bypass", default=False)
@@ -39,8 +45,7 @@ class BudgetClient:
         bypass = final_submission_bypass.get()
         if (
             not bypass
-            and estimate_tokens({"messages": messages, "tools": tools}) + max_output_tokens
-            > remaining
+            and estimate_request_tokens(messages, tools) + max_output_tokens > remaining
         ):
             raise LLMRequestError("Stage budget exceeded.", attempts=0, category="budget_exceeded")
         previous = attempt_allowance.get()
@@ -59,7 +64,7 @@ class BudgetClient:
             raise
         else:
             self.spent += (
-                response.input_tokens or estimate_tokens({"messages": messages, "tools": tools})
+                response.input_tokens or estimate_request_tokens(messages, tools)
             ) + (response.output_tokens or estimate_tokens(response.to_message()))
             return response
         finally:

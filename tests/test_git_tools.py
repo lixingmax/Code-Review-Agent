@@ -542,3 +542,18 @@ async def test_builtin_code_search_returns_compact_grouped_text(
     empty = await registry.execute("code_search", {"query": "DOES_NOT_EXIST_ANYWHERE"})
     assert empty == "No matches found."
 
+
+async def test_builtin_file_read_includes_total_lines_and_file_find_supports_keywords(
+    history: tuple[Path, str, str],
+) -> None:
+    registry, _ = _builtins(history)
+    read_out = await registry.execute("file_read", {"path": "app.py", "start_line": 1, "end_line": 2})
+    assert "File: app.py (Total lines: 2)" in read_out
+    assert "LINE_RANGE: 1-2 | TRUNCATED: false" in read_out
+    assert "2:     return 'new'" in read_out
+    found = json.loads(await registry.execute("file_find", {"pattern": "INNER"}))
+    assert found == ["src/inner.py"]
+    found_path = json.loads(await registry.execute("file_find", {"pattern": "src/inner"}))
+    assert found_path == ["src/inner.py"]
+
+

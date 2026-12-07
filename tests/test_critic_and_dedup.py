@@ -420,6 +420,23 @@ def test_local_cli_displays_critic_audit_and_exports_json(
     print(result.output)
 
 
+async def test_critic_approve_all_comments_shortcut_keeps_all_findings() -> None:
+    comments = [comment("one"), comment("two", start=23)]
+    llm = FakeLLM(
+        LLMResponse(
+            tool_calls=[ToolCall("approve_all_comments", "{}")],
+            input_tokens=40,
+            output_tokens=10,
+        )
+    )
+    stats = RunStats()
+    kept, dropped = await review_comments(llm, comments, [source()], Settings(), stats=stats)
+    assert kept == comments and not dropped and stats.critic_filtered == 0
+    tool_names = [tool["function"]["name"] for tool in llm.requests[0]["tools"]]
+    assert tool_names == ["submit_critic_review", "approve_all_comments"]
+
+
+
 def test_cli_no_critic_disables_only_verification(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

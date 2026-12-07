@@ -17,6 +17,7 @@ from review_agent.llm import (
     LLMResponse,
     Messages,
     ToolCall,
+    estimate_request_tokens,
     estimate_tokens,
 )
 from review_agent.llm.budget import final_submission_scope
@@ -239,7 +240,7 @@ async def run_agent_loop(
                 pacer.reset_reads()
         final_tools = registry.schemas(["submit_comment", "task_done"])
         remaining = settings.max_tokens_budget - stats.total_tokens
-        normal_input = estimate_tokens({"messages": history, "tools": available})
+        normal_input = estimate_request_tokens(history, available)
         final_history = (
             _compact_correction(
                 history, frozen, final_tools, min(remaining, settings.context_window) - 512
@@ -247,7 +248,7 @@ async def run_agent_loop(
             if final_correction
             else [*history, _FINAL]
         )
-        final_input = estimate_tokens({"messages": final_history, "tools": final_tools})
+        final_input = estimate_request_tokens(final_history, final_tools)
         normal_allowance = min(
             settings.max_completion_tokens,
             remaining - normal_input,

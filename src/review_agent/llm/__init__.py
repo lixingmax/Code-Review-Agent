@@ -11,6 +11,7 @@ from review_agent.llm.types import (
     ProviderError,
     ToolCall,
     Usage,
+    estimate_request_tokens,
     estimate_tokens,
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "ToolCall",
     "Usage",
     "create_llm_gateway",
+    "estimate_request_tokens",
     "estimate_tokens",
 ]

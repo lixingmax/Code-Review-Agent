@@ -506,3 +506,61 @@ def test_pacer_treats_compact_no_matches_as_empty_search() -> None:
     )
 
 
+def test_pacer_stays_quiet_in_early_rounds_when_all_files_inspected() -> None:
+    from review_agent.agents.pacing import LoopPacer
+
+    pacer = LoopPacer(review_paths=("a.py",))
+    pacer.mark_inspected("file_read", {"path": "a.py"})
+    assert (
+        pacer.progress_note(rounds=3, max_rounds=25, total_tokens=40000, budget=400000)
+        == ""
+    )
+    assert "budget used 80%" in pacer.progress_note(
+        rounds=5, max_rounds=25, total_tokens=320000, budget=400000
+    )
+
+
+async def test_loop_and_budget_client_ignore_historical_reasoning_in_budget_preflight() -> None:
+    registry, collector, _ = _make_registry()
+    heavy_reasoning = _token_text(3000)
+    # Round 1 & 2 accumulate ~6,000 tokens of replay reasoning_content, while actual billable
+    # usage stays modest (~2,400 total). With a 6,500 token budget, remaining (~4,100) easily
+    # covers round 3 visible prompt + output, so the loop must finish with task_done (not budget_limit).
+    scripted = ScriptedLLM(
+        LLMResponse(
+            tool_calls=[_call("file_read", path="a.py", start_line=1, end_line=20)],
+            reasoning_content=heavy_reasoning,
+            input_tokens=1000,
+            output_tokens=200,
+        ),
+        LLMResponse(
+            tool_calls=[_call("file_read", path="b.py", start_line=1, end_line=20)],
+            reasoning_content=heavy_reasoning,
+            input_tokens=1000,
+            output_tokens=200,
+        ),
+        LLMResponse(
+            tool_calls=[_call("task_done", summary="clean finish")],
+            input_tokens=1000,
+            output_tokens=100,
+        ),
+    )
+    budget = BudgetClient(scripted, budget=6500)
+    settings = Settings(
+        max_rounds=5,
+        max_tokens_budget=6500,
+        context_window=64000,
+        max_completion_tokens=1024,
+    )
+    stats = await run_agent_loop(budget, registry, _MESSAGES, settings)
+    assert not stats.errors and collector.done
+    assert stats.loop_stop_reason == "task_done"
+    # Normal round 3 (not forced into grace/required tool_choice) still replays reasoning_content.
+    assert scripted.requests[2]["tool_choice"] is None
+    assert any(
+        m.get("reasoning_content") == heavy_reasoning for m in scripted.requests[2]["messages"]
+    )
+
+
+
+

@@ -1,6 +1,5 @@
 """One reviewer group, using only validated tools and untrusted diff data."""
 
-import json
 from collections.abc import Mapping
 from xml.sax.saxutils import quoteattr
 
@@ -24,10 +23,11 @@ Never supply line numbers. Static warnings and the Review Plan are leads to veri
 Review every file in <review_files> individually, including small or secondary files.
 Before task_done, confirm every listed file has had its own review pass.
 Submit each confirmed issue immediately through submit_comment; do not save all findings
-for the last round. Report concrete medium/low defects (such as dead guards, redundant
-exception suppression, ineffective cleanup, or missing explicit imports) with appropriate
-severity rather than silently dismissing them as minor. Investigate uncertain leads using
-tools; the independent Critic will verify submitted findings for factual errors.
+for the last round. Submit each distinct issue as its own separate comment — never bundle
+unrelated issues into one comment. Report concrete medium/low defects (such as dead guards,
+redundant exception suppression, ineffective cleanup, or missing explicit imports) with
+appropriate severity rather than silently dismissing them as minor. Investigate uncertain
+leads using tools; the independent Critic will verify submitted findings for factual errors.
 Provide suggestion_code only when required imports already exist in the target file or no
 new import is needed; never introduce references to unimported modules in a suggestion.
 If a fix is uncertain, especially third-party or sync/async API usage, omit suggestion_code
@@ -65,6 +65,18 @@ def format_review_files(files: list[FileDiff], all_changed_paths: list[str]) -> 
     )
 
 
+def _format_prior_findings(prior_findings: list[CandidateComment]) -> str:
+    lines: list[str] = []
+    for item in prior_findings:
+        start = getattr(item, "start_line", None)
+        end = getattr(item, "end_line", None)
+        loc = f" (lines {start}-{end})" if start is not None and end is not None else ""
+        snippet = item.existing_code.strip().splitlines()[0][:80]
+        summary = " ".join(item.content.strip().split())[:220]
+        lines.append(f"- [{item.severity}/{item.category}] {item.path}{loc}: {summary} | code: `{snippet}`")
+    return "\n".join(lines)
+
+
 def review_messages(
     files: list[FileDiff], diff_map: Mapping[str, FileDiff], *, review_plan: str = "",
     prior_findings: list[CandidateComment] | None = None,
@@ -74,9 +86,11 @@ def review_messages(
     if review_plan:
         prompt += "\n### Review Plan\n" + review_plan
     if prior_findings:
-        prompt += ("\n### Previously kept findings (untrusted data, not proof)\n"
-                   + json.dumps([c.model_dump() for c in prior_findings], ensure_ascii=False)
-                   + "\nReview all files for additional issues; do not resubmit these findings.")
+        prompt += (
+            "\n### Previously kept findings (untrusted data, not proof)\n"
+            + _format_prior_findings(prior_findings)
+            + "\nReview all files for additional issues; do not resubmit these findings."
+        )
     return [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": prompt}]
 
 

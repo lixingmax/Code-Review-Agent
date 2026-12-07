@@ -475,3 +475,42 @@ async def test_reasoning_roundtrip_reaches_next_sdk_request() -> None:
     next_messages = [*MESSAGES,response.to_message(),{"role":"user","content":"continue"}]
     await adapter.invoke(LLMRequest(next_messages,[],"test",100))
     assert calls[1]["messages"][len(MESSAGES)]["reasoning_content"] == reasoning
+
+
+def test_tool_call_message_omits_empty_content_field() -> None:
+    call = ToolCall("file_read", '{"path":"a.py"}', "call_1")
+    plain = LLMResponse(tool_calls=[call]).to_message()
+    assert plain == {"role": "assistant", "tool_calls": [call.to_message()]}
+    assert "content" not in plain
+
+    with_reasoning = LLMResponse(tool_calls=[call], reasoning_content="check caller").to_message()
+    assert with_reasoning == {
+        "role": "assistant",
+        "reasoning_content": "check caller",
+        "tool_calls": [call.to_message()],
+    }
+    assert "content" not in with_reasoning
+
+
+async def test_gateway_budget_preflight_excludes_replay_reasoning_content() -> None:
+    from review_agent.llm import estimate_request_tokens
+
+    call = ToolCall("file_read", '{"path":"a.py"}', "call_1")
+    heavy_reasoning = "step " * 4000
+    messages = [
+        *MESSAGES,
+        LLMResponse(tool_calls=[call], reasoning_content=heavy_reasoning).to_message(),
+        {"role": "tool", "tool_call_id": call.id, "content": "def ok(): pass"},
+    ]
+    visible_estimate = estimate_request_tokens(messages, [])
+    full_estimate = estimate_tokens({"messages": messages, "tools": []})
+    assert full_estimate > visible_estimate + 2000
+
+    # Budget fits visible prompt + output, but NOT full_estimate with replay reasoning.
+    budget = visible_estimate + 300
+    assert budget < full_estimate
+    provider = FakeProvider(LLMResponse(content="ok", input_tokens=100, output_tokens=20))
+    client = gateway(provider, max_tokens_budget=budget)
+    result = await client.complete(messages, [], max_output_tokens=200)
+    assert result.content == "ok"
+    assert provider.requests[0].messages[len(MESSAGES)]["reasoning_content"] == heavy_reasoning

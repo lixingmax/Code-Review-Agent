@@ -15,7 +15,7 @@ from review_agent.llm.types import (
     Messages,
     ProviderError,
     Usage,
-    estimate_tokens,
+    estimate_request_tokens,
 )
 from review_agent.tracing.context import emit
 
@@ -64,7 +64,7 @@ class LLMGateway:
             return await self._complete(request)
 
     async def _complete(self, request: LLMRequest) -> LLMResponse:
-        estimate = estimate_tokens({"messages": request.messages, "tools": request.tools})
+        estimate = estimate_request_tokens(request.messages, request.tools)
         limit = request.max_output_tokens
         charged_input = charged_output = 0
         attempt = transient_failures = 0
