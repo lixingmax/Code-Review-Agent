@@ -77,6 +77,15 @@ def _frames(calls: list[ToolCall]) -> Messages:
     return [{"role": "tool", "tool_call_id": call.id, "content": ""} for call in calls]
 
 
+def _strip_history_reasoning(history: Messages) -> Messages:
+    return [
+        {key: value for key, value in message.items() if key != "reasoning_content"}
+        if message.get("role") == "assistant" and "reasoning_content" in message
+        else message
+        for message in history
+    ]
+
+
 def _fit_message(
     history: Messages,
     message: dict[str, Any],
@@ -85,9 +94,11 @@ def _fit_message(
     pending: Messages,
 ) -> dict[str, Any]:
     """Bound newly admitted text; do not summarize or rewrite previous history."""
+    base_history = _strip_history_reasoning(history)
+
     def size(candidate: dict[str, Any]) -> int:
         return estimate_tokens(
-            {"messages": [*history, candidate, *pending, _FINAL], "tools": tools}
+            {"messages": [*base_history, candidate, *pending, _FINAL], "tools": tools}
         )
 
     for key in ("content", "reasoning_content"):
@@ -115,6 +126,7 @@ def _admit_assistant(
     ceiling: int,
     stats: RunStats,
 ) -> None:
+    base_history = _strip_history_reasoning(history)
     while response.tool_calls:
         minimal = {**response.to_message(), "content": ""}
         if "reasoning_content" in minimal:
@@ -122,7 +134,7 @@ def _admit_assistant(
         if (
             estimate_tokens(
                 {
-                    "messages": [*history, minimal, *_frames(response.tool_calls), _FINAL],
+                    "messages": [*base_history, minimal, *_frames(response.tool_calls), _FINAL],
                     "tools": tools,
                 }
             )

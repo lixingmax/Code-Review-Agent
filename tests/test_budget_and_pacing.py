@@ -597,6 +597,38 @@ async def test_compression_ignores_reasoning_and_keeps_recent_rounds_within_wind
     assert len(kept_assistants) >= 3 and len(compact) < len(visible_history)
 
 
+async def test_admit_assistant_does_not_drop_task_done_due_to_historical_reasoning() -> None:
+    registry, collector, _ = _make_registry()
+    heavy = _token_text(3500)
+    # Four turns accumulate ~14,000 tokens of replay reasoning_content in an 8,000-token window,
+    # while visible prompt stays < 3,000. Round 5 task_done must NOT be omitted as oversized.
+    llm = ScriptedLLM(
+        *(
+            LLMResponse(
+                tool_calls=[_call("file_read", path=f"f{i}.py", start_line=1, end_line=10)],
+                reasoning_content=heavy,
+                input_tokens=500,
+                output_tokens=100,
+            )
+            for i in range(4)
+        ),
+        LLMResponse(
+            tool_calls=[_call("task_done", summary="clean finish")],
+            input_tokens=500,
+            output_tokens=50,
+        ),
+    )
+    stats = await run_agent_loop(
+        llm,
+        registry,
+        _MESSAGES,
+        Settings(context_window=8000, max_rounds=8, max_completion_tokens=1024),
+    )
+    assert not stats.errors and not stats.warnings and collector.done
+    assert stats.loop_stop_reason == "task_done"
+
+
+
 
 
 
