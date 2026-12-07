@@ -45,6 +45,7 @@ flowchart LR
 │   ├── diff/                      # 确定性层：Unified Diff 状态机、密钥优先过滤、4 级行号映射与 AST 体检
 │   ├── tools/                     # 只读 Git 对象工具、Ruff/Bandit 静态扫描、工具注册表
 │   ├── llm/                       # 独立 LLM 网关层（types / base / adapters / factory / gateway）
+│   ├── prompts/                   # 随包发布的 Markdown 提示词资源、安全渲染器与 SHA256 指纹（ADR-0005）
 │   ├── agents/                    # Planner 分组、并发 Reviewer 循环、独立 Critic 核验、IoU 去重
 │   ├── mcp/                       # MCP Client、薄 MCP Server、示例 Issue MCP Server
 │   ├── github/                    # GitHub REST 客户端与 422 降级/去重发布器

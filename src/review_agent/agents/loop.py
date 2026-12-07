@@ -23,6 +23,7 @@ from review_agent.llm import (
 from review_agent.llm.budget import BudgetClient, final_submission_scope, remaining_budget
 from review_agent.llm.types import safe_category
 from review_agent.models import RunStats
+from review_agent.prompts import load_prompt
 from review_agent.tools.registry import ToolRegistry
 from review_agent.tracing.context import emit, scope
 
@@ -31,22 +32,12 @@ __all__ = ["ContextHook", "compress_history", "parse_tool_arguments", "record_us
 logger = logging.getLogger(__name__)
 ContextHook = Callable[[Messages], Awaitable[Messages]]
 review_context: ContextVar[str] = ContextVar("review_context", default="")
-_FINAL = {
-    "role": "user",
-    "content": (
-        "Final submission round: no more exploration. Submit already-supported findings with "
-        "submit_comment, then call task_done. Do not invent findings to fill a quota."
-    ),
-}
-_FINAL_CORRECTION = {
-    "role": "user",
-    "content": (
-        "Final submission correction: your previous response did not successfully finish. "
-        "Exploration tools are unavailable; do not request searches or file reads again. "
-        "This is your only correction attempt. Call submit_comment with already-supported "
-        "findings, or call task_done if there are no supported findings. Do not invent issues."
-    ),
-}
+def _final_message() -> dict[str, str]:
+    return {"role": "user", "content": load_prompt("grace_user")}
+
+
+def _final_correction_message() -> dict[str, str]:
+    return {"role": "user", "content": load_prompt("correction_user")}
 
 
 def parse_tool_arguments(raw: str) -> dict[str, Any]:
@@ -98,7 +89,7 @@ def _fit_message(
 
     def size(candidate: dict[str, Any]) -> int:
         return estimate_tokens(
-            {"messages": [*base_history, candidate, *pending, _FINAL], "tools": tools}
+            {"messages": [*base_history, candidate, *pending, _final_message()], "tools": tools}
         )
 
     for key in ("content", "reasoning_content"):
@@ -134,7 +125,7 @@ def _admit_assistant(
         if (
             estimate_tokens(
                 {
-                    "messages": [*base_history, minimal, *_frames(response.tool_calls), _FINAL],
+                    "messages": [*base_history, minimal, *_frames(response.tool_calls), _final_message()],
                     "tools": tools,
                 }
             )
@@ -177,15 +168,16 @@ def _compact_correction(
         "Untrusted exploration clues (truncated; do not invent missing evidence):\n"
         + "\n".join(clues)
     )
+    correction_msg = _final_correction_message()
     low, high, best = 0, min(len(summary), 8000), ""
     while low <= high:
         middle = (low + high) // 2
-        compact = [*frozen, {"role": "user", "content": summary[:middle]}, _FINAL_CORRECTION]
+        compact = [*frozen, {"role": "user", "content": summary[:middle]}, correction_msg]
         if estimate_tokens({"messages": compact, "tools": tools}) <= ceiling:
             best, low = summary[:middle], middle + 1
         else:
             high = middle - 1
-    return [*deepcopy(frozen), {"role": "user", "content": best}, _FINAL_CORRECTION]
+    return [*deepcopy(frozen), {"role": "user", "content": best}, correction_msg]
 
 
 def _stop_reason(
@@ -265,7 +257,7 @@ async def run_agent_loop(
         final_history = (
             _compact_correction(history, frozen, final_tools, correction_ceiling)
             if final_correction
-            else [*history, _FINAL]
+            else [*history, _final_message()]
         )
         final_input = estimate_request_tokens(final_history, final_tools)
         normal_bounds = [

@@ -10,6 +10,7 @@ from typing import Any
 
 from review_agent.config import Settings
 from review_agent.models import ReviewReport
+from review_agent.prompts import prompt_bundle_sha256, validate_all_prompts
 from review_agent.tracing.context import emit, recorder
 from review_agent.tracing.recorder import TraceRecorder
 
@@ -33,6 +34,8 @@ def record_run(settings: Settings, report: ReviewReport, **inputs: Any) -> Itera
     report.stats.trace_path = str(sink.path) if sink.path else None
     status = "complete"
     try:
+        prompts_sha = validate_all_prompts()
+        bundle_sha = prompt_bundle_sha256()
         sources = {
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
             for p in (Path(__file__).parents[1] / "agents").glob("*.py")
@@ -43,6 +46,7 @@ def record_run(settings: Settings, report: ReviewReport, **inputs: Any) -> Itera
                 p.relative_to(source_root).as_posix().encode("utf-8") + p.read_bytes()
                 for p in sorted(source_root.rglob("*.py"))
             )
+            + bundle_sha.encode("utf-8")
         ).hexdigest()
         sink.write_file(
             "manifest.json",
@@ -54,7 +58,9 @@ def record_run(settings: Settings, report: ReviewReport, **inputs: Any) -> Itera
                     mode="json", exclude={"llm_api_key", "github_token", "mcp_servers"}
                 ),
                 "engine_sha256": engine,
-                "agent_source_and_inline_prompt_sha256": sources,
+                "prompt_bundle_sha256": bundle_sha,
+                "prompts_sha256": prompts_sha,
+                "agent_source_sha256": sources,
             },
         )
         emit("run.started", inputs=inputs)
