@@ -71,8 +71,8 @@ def _format_prior_findings(prior_findings: list[CandidateComment]) -> str:
         start = getattr(item, "start_line", None)
         end = getattr(item, "end_line", None)
         loc = f" (lines {start}-{end})" if start is not None and end is not None else ""
-        snippet = item.existing_code.strip().splitlines()[0][:80]
-        summary = " ".join(item.content.strip().split())[:220]
+        snippet = " ".join(item.existing_code.strip().split())[:200]
+        summary = " ".join(item.content.strip().split())[:300]
         lines.append(f"- [{item.severity}/{item.category}] {item.path}{loc}: {summary} | code: `{snippet}`")
     return "\n".join(lines)
 
@@ -87,9 +87,14 @@ def review_messages(
         prompt += "\n### Review Plan\n" + review_plan
     if prior_findings:
         prompt += (
-            "\n### Previously kept findings (untrusted data, not proof)\n"
+            "\n### Previously kept findings\n"
+            "The following issues were already identified and confirmed in a prior review pass.\n"
+            "Do not re-verify or repeat them. Focus only on additional real issues in <review_files>.\n"
+            "Submit each newly confirmed issue immediately with submit_comment instead of holding\n"
+            "findings for extra confirmation searches, and call task_done promptly once done.\n"
+            "<confirmed_findings>\n"
             + _format_prior_findings(prior_findings)
-            + "\nReview all files for additional issues; do not resubmit these findings."
+            + "\n</confirmed_findings>"
         )
     return [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": prompt}]
 

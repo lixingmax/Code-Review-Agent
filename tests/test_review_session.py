@@ -144,6 +144,8 @@ async def test_real_reviewer_fresh_messages_and_cancellation() -> None:
     )
     assert len(fake.requests[0]) == 2
     assert "Previously kept findings" in fake.requests[0][1]["content"]
+    assert "untrusted data, not proof" not in fake.requests[0][1]["content"]
+    assert "<confirmed_findings>" in fake.requests[0][1]["content"]
     assert "- [high/bug] a.py:" in fake.requests[0][1]["content"]
     assert "resolution_stage" not in fake.requests[0][1]["content"]
     assert "### Review Plan" not in fake.requests[0][1]["content"]
