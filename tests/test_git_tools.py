@@ -557,3 +557,49 @@ async def test_builtin_file_read_includes_total_lines_and_file_find_supports_key
     assert found_path == ["src/inner.py"]
 
 
+def test_old_side_uses_merge_base_when_base_branch_diverges(tmp_path: Path) -> None:
+    root = tmp_path / "diverged"
+    root.mkdir()
+    _git(root, "init")
+    _write(root, "app.py", "def keep():\n    return 'ancestor'\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "ancestor")
+    ancestor = _git(root, "rev-parse", "HEAD")
+
+    # Feature PR branches from ancestor and modifies only 1 line.
+    _git(root, "checkout", "-b", "feature")
+    _write(root, "app.py", "def keep():\n    return 'pr_change'\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "pr change")
+    head = _git(root, "rev-parse", "HEAD")
+
+    # Base branch advances independently with 200 extra lines and an unrelated file.
+    _git(root, "checkout", ancestor)
+    _git(root, "checkout", "-b", "main_tip")
+    _write(
+        root,
+        "app.py",
+        "def keep():\n    return 'ancestor'\n" + "def main_only():\n    pass\n" * 50,
+    )
+    _write(root, "main_extra.py", "MAIN_ONLY_MARKER = 1\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "main advanced")
+    base = _git(root, "rev-parse", "HEAD")
+
+    repo = GitRepo(root, base, head)
+    assert repo.base_ref == base
+    assert repo.old_ref == ancestor
+    assert repo.head_ref == head
+
+    diff = repo.get_diff()
+    assert "main_extra.py" not in diff and "main_only" not in diff
+    assert "pr_change" in diff
+
+    # Old-side reads, searches, and file listings must match merge-base (ancestor), not main_tip.
+    old_text = repo.file_read("app.py", 1, 200, side="old")
+    assert "ancestor" in old_text and "main_only" not in old_text
+    assert repo.code_search("MAIN_ONLY_MARKER", side="old") == []
+    assert "main_extra.py" not in repo.file_find("*.py", side="old")
+
+
+

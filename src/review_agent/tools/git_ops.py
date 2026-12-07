@@ -120,9 +120,10 @@ class GitRepo:
             raise ValueError("repo_path must be a Git checkout root")
         self.base_ref = self._pin(base_ref)
         self.head_ref = self._pin(head_ref) if head_ref is not None else None
+        self.old_ref = self._resolve_old_ref()
 
     def _run(self, args: list[str], *, no_match_ok: bool = False, timeout: float = 10) -> str:
-        if args[0] not in {"show", "grep", "ls-tree", "diff"}:
+        if args[0] not in {"show", "grep", "ls-tree", "diff", "merge-base"}:
             raise ValueError("only read-only Git object commands are supported")
         env = {
             key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")
@@ -172,13 +173,23 @@ class GitRepo:
         self.check_path(resolved.relative_to(self.root).as_posix())
         return resolved
 
+    def _resolve_old_ref(self) -> str:
+        """Align the old side with the merge-base commit used by three-dot PR diffs."""
+        if self.head_ref is None:
+            return self.base_ref
+        output = self._run(["merge-base", self.base_ref, self.head_ref], no_match_ok=True).strip()
+        ancestor = output.splitlines()[0].strip() if output else ""
+        if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", ancestor):
+            return ancestor
+        return self.base_ref
+
     def _ref(self, side: Side) -> str:
         if side not in {"old", "new"}:
             raise ValueError("side must be old or new")
-        return self.head_ref if side == "new" and self.head_ref is not None else self.base_ref
+        return self.head_ref if side == "new" and self.head_ref is not None else self.old_ref
 
     def get_diff(self) -> str:
-        comparison = f"{self.base_ref}...{self.head_ref}" if self.head_ref else self.base_ref
+        comparison = f"{self.old_ref}..{self.head_ref}" if self.head_ref else self.base_ref
         args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"]
         return self._run(
             args + ["--src-prefix=a/", "--dst-prefix=b/", "--unified=3", comparison, "--"]

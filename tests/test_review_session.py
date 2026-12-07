@@ -236,3 +236,28 @@ def test_finding_fingerprint_handles_surrogate_without_collisions() -> None:
     first = comment().model_copy(update={"content": "bad" + chr(0xD800)})
     second = first.model_copy(update={"content": "bad" + chr(0xD801)})
     assert session.fingerprint(first) != session.fingerprint(second)
+
+
+async def test_session_drops_unresolved_comment_absent_from_new_file() -> None:
+    async def review(*args: Any, stats: RunStats, **kwargs: Any) -> Any:
+        stats.loop_stop_reason = "task_done"
+        ghost = comment("ghost").model_copy(
+            update={"existing_code": "deleted_line_not_in_new_file()"}
+        )
+        return [ghost, comment("real")], stats
+
+    files = changed()
+    kept, dropped, stats = await session.review_group_session(
+        object(),
+        object(),
+        files,
+        {f.path: f for f in files},
+        Settings(enable_critic=False, max_review_passes=1),
+        stats=RunStats(),
+        reviewer=review,
+    )
+    assert not stats.errors
+    assert [c.id for c in kept] == ["real"]
+    assert len(dropped) == 1 and dropped[0].comment.id == "ghost"
+    assert dropped[0].reason == "code_not_found"
+

@@ -11,7 +11,7 @@ from review_agent.agents.dedup import deduplicate, overlaps
 from review_agent.agents.loop import review_context
 from review_agent.agents.reviewer import review_file_group, review_messages, review_registry
 from review_agent.config import Settings
-from review_agent.diff.resolver import resolve_comment
+from review_agent.diff.resolver import _full_rows, _matches, _queries, resolve_comment
 from review_agent.llm import LLMClient, estimate_tokens
 from review_agent.llm.budget import BudgetClient, remaining_budget
 from review_agent.models import (
@@ -162,12 +162,40 @@ async def review_group_session(
                 candidates = []
                 local.loop_stop_reason = "failed"
             resolved = [resolve_comment(c, allowed_files) for c in candidates]
+            file_map = {file.path: file for file in allowed_files}
+            valid_resolved: list[ResolvedComment] = []
             for comment in resolved:
                 emit("finding.resolved", finding_id=comment.id, finding=comment.model_dump())
+                target_file = file_map.get(comment.path)
+                if (
+                    comment.resolution_stage == "unresolved"
+                    and target_file is not None
+                    and target_file.status != "deleted"
+                    and target_file.new_content is not None
+                    and not any(
+                        _matches(_full_rows(target_file), query, no_blank=True)
+                        for query in _queries(comment.existing_code)
+                    )
+                ):
+                    dropped.append(
+                        DroppedComment(
+                            comment=comment,
+                            reason="code_not_found",
+                            reasoning="Quoted existing_code was not found in the target new file.",
+                        )
+                    )
+                    emit(
+                        "finding.dropped",
+                        finding_id=comment.id,
+                        reason="code_not_found",
+                        reasoning="Quoted existing_code was not found in the target new file.",
+                    )
+                    continue
+                valid_resolved.append(comment)
             # Exact repeats do not incur Critic calls again.
             seen = {fingerprint(c): c for c in kept}
             fresh = []
-            for comment in resolved:
+            for comment in valid_resolved:
                 if (
                     fingerprint(comment) in seen
                     and _SEVERITY[comment.severity]
