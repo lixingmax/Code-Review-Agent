@@ -3,6 +3,7 @@
 > 一个轻量、可控、面向工程落地的 **Python GitHub PR 自动代码审查 Agent**。
 > 不依赖黑盒编排框架，用纯 Python 实现了「**确定性 Diff 解析与安全护栏 → 语义分组 → 多遍并行只读翻仓探索 → 4 级确定性行号映射 → 独立 Critic 非对称核验 → GitHub 行级评论发布 & 双向 MCP 接入**」的完整闭环，并在 **AACR-Bench v2** 真实开源 PR 上完成了与阿里 `open-code-review` 的同模型正面对标。
 
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 ![Python](https://img.shields.io/badge/Python-%3E%3D3.11-3776AB?logo=python&logoColor=white)
 ![Pydantic](https://img.shields.io/badge/Pydantic-v2-E92063)
 ![Tests](https://img.shields.io/badge/Offline%20Tests-536%20passed-2EA043)
@@ -16,11 +17,12 @@
 ## 目录
 
 1. [架构设计：为什么这么搭？参考了谁？](#1-架构设计为什么这么搭参考了谁)
-2. [项目结构与设计文档（ADR 演进全览）](#2-项目结构与设计文档adr-演进全览)
+2. [项目结构与模块职责](#2-项目结构与模块职责)
 3. [支持的功能与详细使用指南](#3-支持的功能与详细使用指南)
 4. [项目思考过程：设计盲区与架构演进复盘](#4-项目思考过程设计盲区与架构演进复盘)
 5. [AACR-Bench v2 实测效果（与阿里 OCR 正面对标）](#5-aacr-bench-v2-实测效果与阿里-ocr-正面对标)
 6. [后续改进方向（Roadmap）](#6-后续改进方向roadmap)
+7. [开源协议（License）](#7-开源协议license)
 
 ---
 
@@ -63,12 +65,10 @@ flowchart LR
 
 ---
 
-## 2. 项目结构与设计文档（ADR 演进全览）
-
-### 2.1 目录职责一览
+## 2. 项目结构与模块职责
 
 ```text
-code-review/
+Code-Review-Agent/
 ├── src/review_agent/
 │   ├── config.py                  # Pydantic v2 分层配置（环境变量 > .env > TOML > 默认值）
 │   ├── models.py                  # 全局强类型数据契约（FileDiff / CandidateComment / ResolvedComment / RunStats）
@@ -84,28 +84,10 @@ code-review/
 │   └── github/                    # 【发布层】GitHub REST 客户端、Hunk 边界校验、422 降级与 IoU 去重发布器
 ├── tests/                         # 536 条全离线单元测试（零真实 API、零外网依赖）
 ├── eval/                          # AACR-Bench v2 冻结集构建脚本、评测运行器与分层汇总脚本
+├── datasets/aacr-bench/           # AACR-Bench 公开基准数据（Apache-2.0，详见目录下 NOTICE）
 ├── .github/workflows/             # GitHub Action 自动 PR 审查工作流（签出可信 base + 只读 fetch PR）
-└── docs/
-    ├── superpowers/specs/         # 主架构设计蓝图（项目起点）
-    ├── adr/                       # 架构决策记录 ADR 0001 ~ 0007（完整演进脉络）
-    ├── log/                       # 9 题 AACR-Bench 完整运行日志、阿里 OCR 原始产出、官方 Judge 明细与复盘
-    └── CODEX_MCP.md               # Codex / Cursor 接入 MCP Server & Client 完整教程
+└── LICENSE                        # MIT 开源协议
 ```
-
-### 2.2 ADR 架构决策索引（从初版到现在的演进路线）
-
-如果想把本项目当作 Agent 工程学习材料，建议按顺序翻阅这 7 份简短的 ADR：
-
-| 文档 | 主题 | 解决的核心问题 | 状态 |
-|---|---|---|---|
-| [主设计蓝图](docs/superpowers/specs/2026-12-03-pr-code-review-agent-design.md) | 总体架构设计 | 确定性层/AI 层分离、只读 Git 安全边界、4 级定位与 Critic 闭环 | 已实现 |
-| [ADR 0001](docs/adr/0001-llm-gateway-factory.md) | 独立 LLM 网关与工厂层 | 隔离 `openai` SDK，统一路由、重试、预算预检与离线测试注入 | 已实现 |
-| [ADR 0002](docs/adr/0002-multi-group-budget-and-grace-recovery.md) | 多组预算与临终交卷恢复 | 解决多组并发预算分配与轮次/窗口耗尽前的 Grace 补交机制 | 已实现（后续由 ADR 0006 升级） |
-| [ADR 0003](docs/adr/0003-plan-task-and-review-recall.md) | 风险计划与召回增强 | 大改动触发 `PLAN_TASK`、原始多行 Diff 透传、动态交卷预留 | 已实现 |
-| [ADR 0004](docs/adr/0004-review-passes-search-tracing.md) | 多遍审阅、正则搜索与轨迹记录 | 实现 Pass 1→Critic→Pass 2 查漏闭环、Git ERE 正则搜索、JSONL Trace | 已实现 |
-| [ADR 0005](docs/adr/0005-prompt-resource-management.md) | 提示词独立管理 | 将 10 份长提示词迁出为随 wheel 发布的 `.md` 资源，带单次安全渲染与 SHA256 指纹 | 已实现 |
-| [ADR 0006](docs/adr/0006-budget-compression-and-loop-pacing.md) | 全局共享预算、窗口压缩与冷静报数 | 共享全局预算池（默认不设硬顶）、剥离思考链防误压缩、保证 Critic 不跳过 | 已实现 |
-| [ADR 0007](docs/adr/0007-review-checklist-critic-guard-and-compact-tools.md) | 审查清单、Critic 保护与工具增强 | Critic `approve_all_comments` 快捷放行、行号元信息、紧凑搜索与 Pass 2 摘要 | 已实现 |
 
 ---
 
@@ -116,8 +98,8 @@ code-review/
 **前置要求**：Python `>= 3.11`、Git、[uv](https://docs.astral.sh/uv/)。
 
 ```bash
-git clone https://github.com/lixingmax/code-review.git
-cd code-review
+git clone https://github.com/lixingmax/Code-Review-Agent.git
+cd Code-Review-Agent
 uv sync
 ```
 
@@ -228,18 +210,19 @@ uv run review-agent github \
 
 ### 3.4 功能三：双向 MCP 协议接入（Codex / Cursor & 外部工具）
 
-详细步骤见 [docs/CODEX_MCP.md](docs/CODEX_MCP.md)，简明用法如下：
+支持同时作为 MCP Server 被 AI 编程工具调用，或作为 MCP Client 挂载外部只读工具：
 
 1. **作为 MCP Server 被 Codex / Cursor 调用**（对话里直接喊它审代码）：
    运行 `uv run review-agent mcp-serve`（通过 `FastMCP` 暴露 `review_local_diff` 与 `review_pr` 两个只读工具），在 Codex `config.toml` 中配置：
    ```toml
    [mcp_servers.review_agent]
-   command = "<path/to/code-review>/.venv/bin/python"   # Windows 为 .venv/Scripts/python.exe
+   command = "<path/to/Code-Review-Agent>/.venv/bin/python"   # Windows 为 .venv/Scripts/python.exe
    args = ["-m", "review_agent.mcp.server"]
-   cwd = "<path/to/code-review>"
+   cwd = "<path/to/Code-Review-Agent>"
    startup_timeout_sec = 20
    tool_timeout_sec = 600
    ```
+   > 如不希望 MCP 调用在目标仓库下生成 `.review-agent/runs/` 轨迹文件，可在 `.env` 中设置 `REVIEW_AGENT_TRACE_ENABLED=false` 或在 `review_agent.toml` 中配置 `trace_enabled = false`。
 2. **作为 MCP Client 挂载外部工具**（让审查 Agent 在翻仓时还能顺手查 Issue / 设计文档）：
    在 `review_agent.toml` 中取消注释 `[mcp_servers.issues]` 段即可接入内置示例只读 GitHub Issue 服务（支持 `stdio` 与 `streamable_http`，强制 `allowed_tools` 白名单、15s 超时，且外部工具绝不允许覆盖内置工具名）。
 
@@ -263,12 +246,12 @@ uv run pytest -q
 
 这部分不讲普通的代码 Bug，只复盘我们在整个项目推进过程中，**由于最初架构设计里“少了某个机制”或“想当然了某个假设”，导致在真实开源 PR 上暴露出的 6 个系统性问题，以及我们是怎么用工程架构把它们一个个治好的**。
 
-### 思考 1：以为“一个对话查到底”就够了 → 结果上下文越滚越重、召回暴跌（→ ADR 0004）
+### 思考 1：以为“一个对话查到底”就够了 → 结果上下文越滚越重、召回暴跌
 - **当初没做什么**：V1/V2 只有一个单遍探索循环，没有把“探索”和“复核查漏”拆开。
 - **导致的后果**：PR 稍微复杂一点，模型前几轮被一个局部小线索牵着走，上下文滚到 10 万 token 后注意力严重分散，后面几个文件草草扫一眼就结束；实测 V1/V2 在 7 题配对集上的召回只有 `28.6%`，甚至不如一次性看裸 Diff 的基线！
 - **架构解法**：引入显式的 **多遍会话调度（`session.py`）**：Pass 1 正常结束后，立刻对本遍发现做确定性行号定位 → 独立 Critic 核验 → 重叠去重；如果本遍有新增有效发现且未达最大遍数，**新开一段干净对话**进入 Pass 2，去掉旧计划、只携带“已确认问题的紧凑清单”专门查漏；若某一遍无新发现则立刻早停。
 
-### 思考 2：把总预算按 Diff 行数硬切给各分组，且没给收尾阶段留“绿色通道”（→ ADR 0006）
+### 思考 2：把总预算按 Diff 行数硬切给各分组，且没给收尾阶段留“绿色通道”
 - **当初没做什么**：最初我们按每个分组的改动行数比例，把 20 万总预算静态切块分给每个组，并且 Critic 和临终交卷轮（Grace Round）也要走同一道预算扣减闸门。
 - **导致的后果**：
   1. 改了 10 行但牵扯 5 个调用方的关键文件，因为 Diff 小只分到极少预算，刚查两步就被掐断；
@@ -290,7 +273,7 @@ uv run pytest -q
 - **导致的后果**：模型被逼成“强迫症审计员”——明明已经看完没问题了，只要轮次还没到 30 轮，就绝不肯调用 `task_done`，导致大量 PR 死磕到第 29~31 轮，Pass 2 在 5 道无新 Bug 的 PR 上合计空烧了 **74 分钟**；同时 4~9 个相关文件经常被拆碎成多个小组重复建立上下文。
 - **架构解法**：横向复盘阿里 `open-code-review` 的日志与源码后，我们把提示词改成了**克制精准风格**（明确 `Favor precision over recall`、聚焦新增代码、Pass 2 无新发现立刻 `task_done`），并给分组提示词补齐 4 条语义聚类标准、要求先输出主题 `label` 再归并索引。结果在全部 9 道 PR 上把上限放宽到 **50 轮**，总耗时反而下降 **21.8%**、Token 省 **27.1%**、**0 次撞上限**（旧版 30 轮撞了 7 次），精准率从 `41.7%` 升至 **`47.8%`**。
 
-### 思考 6：早期把长提示词硬编码在 Python 代码里（→ ADR 0005）
+### 思考 6：早期把长提示词硬编码在 Python 代码里
 - **当初没做什么**：图省事直接把 5 个角色的长提示词写成 `.py` 里的多行字符串。
 - **导致的后果**：改一句提示词要翻好几个模块，Git Diff 混在业务逻辑里极难评审；更重要的是，跑评测时如果只记录代码哈希，很难一眼看清“哪一版提示词对应哪一版分数”。
 - **架构解法**：将全部 10 份提示词抽离到 `src/review_agent/prompts/*.md`，用标准库 `importlib.resources` + `string.Template` 实现固定白名单与单次安全渲染（Diff 里带 `$HOME` / `${var}` / `{}` / 中文 / CRLF 都绝不会被二次解析），启动时自动校验全部模板并把每份提示词的 SHA256 指纹写进 trace `manifest.json`。
@@ -301,8 +284,8 @@ uv run pytest -q
 
 为避免“自己出题自己打分”，项目采用开源基准 **AACR-Bench v2** 冻结的真实 Python 开源 PR（覆盖 `browser-use`、`ComfyUI`、`RAGFlow`、`Langflow`、`vLLM` 五个大型真实项目），全程使用未修改的 **官方 `file_semantic` LLM-as-a-Judge 裁判**（严格采用官方 `summary` 的 `hit_new_gt` 计分口径，**同一标准 Bug 的多条重复命中不重复加分**）。
 
-> **统一实验条件**：评审模型均为 `trae-cn/deepseek-v4.1-flash-max`，独立裁判均为 `trae-cn/glm-5.3-max`。
-> 原始 10 题中，`vllm-project/vllm@075f1b5` 在本机默认 `120s` 超时下连续 3 次超时未能完成，因此以下完整归档与对标统计均为完整跑通的 **9 道 PR**（全部脱敏日志、原始产出与官方裁判明细均已开源归档在 **[docs/log/](docs/log/README.md)**）。
+> **统一实验条件**：评审模型均为 `deepseek-v4.1-flash-max`，独立裁判均为 `glm-5.3-max`。
+> 原始 10 题中，`vllm-project/vllm@075f1b5` 在本机默认 `120s` 超时下连续 3 次超时未能完成，因此以下对标统计均为完整跑通的 **9 道 PR**（可通过下方评测脚本自行复现）。
 
 ### 5.1 全 9 题统一口径官方判分对标（`review-agent` vs 阿里 `open-code-review`）
 
@@ -321,7 +304,7 @@ uv run pytest -q
   - `vllm@a800045`：精准定位 `AIMODataset` 硬编码 `dataset_split="train"` 覆盖 `--hf-split` 参数的真实 Bug（阿里同题 0 评论漏报）；
   - `browser-use@72f1585`：比阿里更快（`1,034s` vs `1,224s`）、Token 更省（`1.22M` vs `1.81M`）并实现 2/2 满分召回。
 
-> **历史迭代演进脉络**：早期 V1（20 万切块预算）在 7 题配对集上 F1 仅 `37.5%`，V2 曾一度跌到 `34.3%`；经过 ADR 0004~0007 与上述 6 项系统性改造后，全 9 题统一口径 F1 稳定在 **`47.9%`（旧版强召回档 `50.5%`）**，均显著领先同模型下的阿里 `open-code-review`（`40.4%`）。完整逐题数据、原始日志与客观不足分析请直接查看 **[docs/log/README.md](docs/log/README.md)**。
+> **历史迭代演进脉络**：早期 V1（20 万切块预算）在 7 题配对集上 F1 仅 `37.5%`，V2 曾一度跌到 `34.3%`；经过上述 6 项系统性架构改造后，全 9 题统一口径 F1 稳定在 **`47.9%`（旧版强召回档 `50.5%`）**，均显著领先同模型下的阿里 `open-code-review`（`40.4%`）。
 
 <details>
 <summary>点击展开：AACR-Bench v2 评测复现命令</summary>
@@ -363,3 +346,10 @@ uv run pytest -q
    - 借鉴 `open-code-review` 的按扩展名加载规则思路，为 Python / TypeScript / Go / SQL 分别挂载轻量规则文档；并利用 GitHub PR 上开发者对评论的反馈（如 👍/👎 或主动关闭），沉淀成仓库级 `.reviewrules` 误报记忆，越用越懂团队习惯。
 6. **多模型成本分层路由（Model Routing）**
    - 利用现有的独立 `llm/` 网关层，把分组、历史压缩、小改动初筛路由到低成本高速模型，把核心并发/安全推理和独立 Critic 核验路由到强推理模型，在不掉 F1 的前提下把单次 PR 的推理成本再砍一半。
+
+---
+
+## 7. 开源协议（License）
+
+- 本项目源代码与评测脚本采用 **[MIT License](LICENSE)** 开源。
+- `datasets/aacr-bench/` 目录下的第三方基准测试数据源自 [AACR-Bench](https://huggingface.co/datasets/Alibaba-Aone/aacr-bench)（arXiv:2601.19494），遵循原项目的 **Apache License 2.0**（详见 [datasets/aacr-bench/NOTICE](datasets/aacr-bench/NOTICE)）。

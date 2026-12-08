@@ -2,6 +2,8 @@
 name = "review-agent"
 version = "0.1.0"
 description = "Lightweight GitHub PR code review agent"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2,<3",

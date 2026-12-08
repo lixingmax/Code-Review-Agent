@@ -1,6 +1,3 @@
-# Read-only reference repositories; dataset copies live under /datasets/.
-/开源方案参考/
-
 # Local Python environment and generated files
 .venv/
 __pycache__/
@@ -25,7 +22,7 @@ dist/
 # Defensive guard in case judge.env is placed directly under eval/ instead of eval/outputs/
 /eval/judge.env
 
-# 本地 VS Code 配置
+# Local editor settings
 /.vscode/
 
 # Private process records

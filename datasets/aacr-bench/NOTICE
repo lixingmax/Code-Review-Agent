@@ -1,0 +1,16 @@
+AACR-Bench Dataset Notice
+=========================
+
+The benchmark dataset files in this directory (`v1/` and `v2/`) are sourced from
+AACR-Bench (Multi-lingual, Repository-level Context-aware Automated Code Review
+Benchmark):
+
+- Dataset: https://huggingface.co/datasets/Alibaba-Aone/aacr-bench
+- Paper:   https://arxiv.org/abs/2601.19494
+
+These third-party dataset files are licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0) by their original authors.
+
+The MIT License in the repository root applies to the `review-agent` source code
+and evaluation harness scripts, and does not override the Apache-2.0 license of
+the AACR-Bench dataset files in this directory.
