@@ -180,7 +180,9 @@ async def review_comments(
             continue
         try:
             with final_submission_scope():
-                response = await llm.complete(messages, _CRITIC_TOOLS, max_output_tokens=limit)
+                response = await llm.complete(
+                    messages, _CRITIC_TOOLS, max_output_tokens=limit, **settings.aux_model_options()
+                )
             record_usage(stats, response, estimate)
         except Exception as exc:  # noqa: BLE001 -- fail open: never lose findings on provider failure.
             record_usage(stats, exc, estimate)

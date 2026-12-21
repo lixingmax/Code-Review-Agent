@@ -240,3 +240,64 @@ def test_small_patches_and_empty_input() -> None:
     file = _file("app.py", raw_patch="small")
     assert filter_diffs([file], FilterConfig(max_diff_chars=5)) == ([file], [])
     assert filter_diffs([]) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "README.md",
+        "readme",
+        "benchmarks/README.md",
+        "CHANGELOG.MD",
+        "docs/guide.md",
+        "docs/api.rst",
+        "docs/conf.py",
+        "doc/notes.txt",
+    ],
+)
+def test_doc_files_filtered_by_default_and_opt_in_allowed(path: str) -> None:
+    kept, skipped = filter_diffs([_file(path)])
+    assert not kept and skipped[0].reason == "doc_file"
+    kept_opt_in, skipped_opt_in = filter_diffs([_file(path)], FilterConfig(skip_docs=False))
+    assert [file.path for file in kept_opt_in] == [path] and not skipped_opt_in
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tests/test_browser.py",
+        "tests/conftest.py",
+        "tests/v1/core/test_prefix_caching.py",
+        "src/test_auth.py",
+        "src/auth_test.py",
+        "pkg/service_test.go",
+        "web/app.test.tsx",
+        "web/app.spec.ts",
+        "web/__tests__/helper.ts",
+        "src/FooTest.java",
+        "spec/foo_spec.rb",
+    ],
+)
+def test_test_files_filtered_by_default_and_opt_in_allowed(path: str) -> None:
+    kept, skipped = filter_diffs([_file(path)])
+    assert not kept and skipped[0].reason == "test_file"
+    kept_opt_in, skipped_opt_in = filter_diffs([_file(path)], FilterConfig(skip_tests=False))
+    assert [file.path for file in kept_opt_in] == [path] and not skipped_opt_in
+
+
+def test_secrets_override_doc_and_test_filters_and_include_keeps_default_skip() -> None:
+    files = [
+        _file("tests/.env"),
+        _file("docs/private.pem"),
+        FileDiff(path="docs/README.md", old_path=".env", status="renamed"),
+        FileDiff(path="src/promoted.py", old_path="docs/draft.md", status="renamed"),
+        _file("tests/test_app.py"),
+    ]
+    kept, skipped = filter_diffs(files, FilterConfig(include=["**/*.py", "docs/**", "tests/**"]))
+    assert [file.path for file in kept] == ["src/promoted.py"]
+    assert [(s.path, s.reason) for s in skipped] == [
+        ("tests/.env", "sensitive_path"),
+        ("docs/private.pem", "sensitive_path"),
+        ("docs/README.md", "sensitive_path"),
+        ("tests/test_app.py", "test_file"),
+    ]

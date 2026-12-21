@@ -1,4 +1,4 @@
-"""Calm round pacing, duplicate-read interception and consecutive empty-round guard."""
+"""Calm round pacing, duplicate read/search interception and consecutive empty-round guard."""
 
 import json
 from collections.abc import Mapping, Sequence
@@ -10,7 +10,10 @@ MAX_CONSECUTIVE_EMPTY_ROUNDS = 3
 
 
 def _normalize(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./")
+    clean = path.replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.lstrip("/")
 
 
 def _read_key(arguments: Mapping[str, Any]) -> tuple[str, str, int, int] | None:
@@ -31,78 +34,115 @@ def _read_key(arguments: Mapping[str, Any]) -> tuple[str, str, int, int] | None:
     return _normalize(raw_path), side, start, end
 
 
+def _search_key(
+    arguments: Mapping[str, Any],
+) -> tuple[str, str, str, str, bool, tuple[str, ...]] | None:
+    query = arguments.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return None
+    mode = arguments.get("mode", "literal")
+    side = arguments.get("side", "new")
+    case_sensitive = arguments.get("case_sensitive", False)
+    raw_prefix = arguments.get("path_prefix")
+    raw_patterns = arguments.get("file_patterns")
+    if (
+        not isinstance(mode, str)
+        or not isinstance(side, str)
+        or not isinstance(case_sensitive, bool)
+    ):
+        return None
+    if raw_prefix is None:
+        prefix = ""
+    elif isinstance(raw_prefix, str):
+        prefix = _normalize(raw_prefix.strip()) if raw_prefix.strip() else ""
+    else:
+        return None
+    if raw_patterns is None:
+        patterns: tuple[str, ...] = ()
+    elif isinstance(raw_patterns, Sequence) and not isinstance(raw_patterns, (str, bytes)):
+        if any(not isinstance(item, str) for item in raw_patterns):
+            return None
+        patterns = tuple(sorted(item.replace("\\", "/").strip() for item in raw_patterns))
+    else:
+        return None
+    norm_query = query.casefold() if mode == "literal" and not case_sensitive else query
+    return norm_query, prefix, side, mode, case_sensitive, patterns
+
+
 @dataclass
 class LoopPacer:
     """Deterministic per-pass tracker; zero model calls and cache-prefix safe."""
 
-    review_paths: tuple[str, ...] = ()
     max_empty_rounds: int = MAX_CONSECUTIVE_EMPTY_ROUNDS
-    _inspected: set[str] = field(default_factory=set)
     _reads: dict[tuple[str, str], list[tuple[int, int, int]]] = field(default_factory=dict)
+    _searches: dict[tuple[str, str, str, str, bool, tuple[str, ...]], int] = field(
+        default_factory=dict
+    )
     consecutive_empty_rounds: int = 0
 
-    def __post_init__(self) -> None:
-        self.review_paths = tuple(_normalize(path) for path in self.review_paths if path)
-
-    def reset_reads(self) -> None:
-        """Clear cached read spans after compression replaces old source text."""
+    def reset_cache(self) -> None:
+        """Clear cached read/search records after compression replaces old tool outputs."""
         self._reads.clear()
+        self._searches.clear()
 
-    def intercept_duplicate_read(
+    def intercept_duplicate_call(
         self, tool_name: str, arguments: Mapping[str, Any], current_round: int
     ) -> str | None:
-        """Short-circuit substantial file_read spans already present in history."""
-        if tool_name != "file_read":
+        """Short-circuit substantial duplicate file_read spans or identical code_search calls."""
+        if tool_name == "file_read":
+            key = _read_key(arguments)
+            if key is None:
+                return None
+            path, side, start, end = key
+            for prev_start, prev_end, prev_round in self._reads.get((path, side), ()):
+                if prev_round < current_round and prev_start <= start and end <= prev_end:
+                    return json.dumps(
+                        {
+                            "notice": (
+                                f"Already read {path}:{prev_start}-{prev_end} ({side}) in round "
+                                f"{prev_round}. Refer to the earlier output instead of re-reading; "
+                                "inspect another range/file or conclude with current evidence."
+                            ),
+                            "duplicate_read": True,
+                        },
+                        ensure_ascii=False,
+                    )
             return None
-        key = _read_key(arguments)
-        if key is None:
-            return None
-        path, side, start, end = key
-        for prev_start, prev_end, prev_round in self._reads.get((path, side), ()):
-            if prev_round < current_round and prev_start <= start and end <= prev_end:
+        if tool_name == "code_search":
+            search_key = _search_key(arguments)
+            if search_key is None:
+                return None
+            prev_round = self._searches.get(search_key)
+            if prev_round is not None and prev_round < current_round:
+                query = str(arguments.get("query", ""))[:80]
                 return json.dumps(
                     {
                         "notice": (
-                            f"Already read {path}:{prev_start}-{prev_end} ({side}) in round "
-                            f"{prev_round}. Refer to the earlier output instead of re-reading; "
-                            "inspect another range/file or conclude with current evidence."
+                            f"Already ran identical code_search for {query!r} in round "
+                            f"{prev_round}. Refer to the earlier output instead of repeating the "
+                            "same search; refine the query/path or conclude with current evidence."
                         ),
-                        "duplicate_read": True,
+                        "duplicate_search": True,
                     },
                     ensure_ascii=False,
                 )
         return None
 
-    def record_read(
+    def record_call(
         self, tool_name: str, arguments: Mapping[str, Any], result: str, current_round: int
     ) -> None:
-        if tool_name != "file_read" or len(result) < _DUPLICATE_READ_MIN_CHARS:
-            return
-        key = _read_key(arguments)
-        if key is None:
-            return
-        path, side, start, end = key
-        self._reads.setdefault((path, side), []).append((start, end, current_round))
-
-    def mark_inspected(self, tool_name: str, arguments: Mapping[str, Any]) -> None:
-        if not self.review_paths:
-            return
-        if tool_name in {"file_read", "file_read_diff"}:
-            path = arguments.get("path")
-            if isinstance(path, str):
-                self._inspected.add(_normalize(path))
+        if tool_name == "file_read":
+            if len(result) < _DUPLICATE_READ_MIN_CHARS:
+                return
+            key = _read_key(arguments)
+            if key is None:
+                return
+            path, side, start, end = key
+            self._reads.setdefault((path, side), []).append((start, end, current_round))
         elif tool_name == "code_search":
-            prefix = arguments.get("path_prefix")
-            if isinstance(prefix, str) and prefix.strip():
-                clean = _normalize(prefix)
-                if clean in self.review_paths:
-                    self._inspected.add(clean)
-        elif tool_name == "submit_comment":
-            comments = arguments.get("comments")
-            if isinstance(comments, Sequence) and not isinstance(comments, (str, bytes)):
-                for item in comments:
-                    if isinstance(item, Mapping) and isinstance(item.get("path"), str):
-                        self._inspected.add(_normalize(item["path"]))
+            search_key = _search_key(arguments)
+            if search_key is not None:
+                self._searches.setdefault(search_key, current_round)
 
     @staticmethod
     def is_useful_result(
@@ -134,9 +174,6 @@ class LoopPacer:
         self.consecutive_empty_rounds += 1
         return self.consecutive_empty_rounds >= self.max_empty_rounds
 
-    def uninspected_files(self) -> list[str]:
-        return [path for path in self.review_paths if path not in self._inspected]
-
     def progress_note(
         self,
         *,
@@ -145,27 +182,27 @@ class LoopPacer:
         total_tokens: int,
         budget: int,
     ) -> str:
-        """Emit a calm status line only when an actionable signal is active."""
+        """Stay silent during normal exploration; emit calm brake cues only near limits."""
         remaining = max(0, max_rounds - rounds)
         pct = min(100, int(total_tokens * 100 / budget)) if budget > 0 else None
-        uninspected = self.uninspected_files()
-        low_budget_or_rounds = remaining <= 3 or (pct is not None and pct >= 75)
+        near_round_limit = remaining <= 3 or (max_rounds >= 8 and rounds * 4 >= max_rounds * 3)
+        near_budget = pct is not None and pct >= 75
         empty_nudge = self.consecutive_empty_rounds == self.max_empty_rounds - 1
-        if not (uninspected or low_budget_or_rounds or empty_nudge):
+        if not (near_round_limit or near_budget or empty_nudge):
             return ""
         parts = [f"round {rounds}/{max_rounds}"]
-        if remaining <= 3:
+        if near_round_limit:
             parts.append(f"{remaining} exploration round(s) left")
         if pct is not None:
             parts.append(f"budget used {pct}%")
         line = "; ".join(parts)
         extras: list[str] = []
-        if remaining <= 2 or (pct is not None and pct >= 80):
+        if (
+            remaining <= 2
+            or (max_rounds >= 8 and rounds * 4 >= max_rounds * 3)
+            or (pct is not None and pct >= 80)
+        ):
             extras.append("Prioritize remaining key checks and prepare to wrap up.")
-        if uninspected:
-            preview = ", ".join(uninspected[:5])
-            suffix = f" (+{len(uninspected) - 5} more)" if len(uninspected) - 5 > 0 else ""
-            extras.append(f"Uninspected review files: {preview}{suffix}.")
         if empty_nudge:
             extras.append(
                 "No new evidence in the last 2 rounds; try a different query/mode "

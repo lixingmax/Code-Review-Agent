@@ -32,6 +32,7 @@ def isolated_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
             "LLM_API_KEY",
             "LLM_BASE_URL",
             "LLM_MODEL",
+            "LLM_FAST_MODEL",
             "GITHUB_TOKEN",
         }:
             monkeypatch.delenv(key)
@@ -121,7 +122,33 @@ def test_templates_load_without_credentials() -> None:
     )
     assert settings.llm_api_key is None
     assert settings.github_token is None
+    assert settings.llm_fast_model == ""
+    assert settings.aux_model_options() == {}
     assert settings.filters.exclude == []
+    assert settings.filters.skip_docs is True
+    assert settings.filters.skip_tests is True
+
+
+def test_fast_model_and_filter_toggles_load_from_env_and_toml(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_text(
+        Path("review_agent.toml"),
+        'llm_fast_model = "toml-fast"\n[filters]\nskip_docs = false\nskip_tests = false\n',
+    )
+    toml_settings = load_config(env_file=None)
+    assert toml_settings.llm_fast_model == "toml-fast"
+    assert toml_settings.aux_model_options() == {"model": "toml-fast"}
+    assert toml_settings.filters.skip_docs is False
+    assert toml_settings.filters.skip_tests is False
+
+    monkeypatch.setenv("LLM_FAST_MODEL", "env-fast")
+    monkeypatch.setenv("REVIEW_AGENT_FILTERS__SKIP_DOCS", "true")
+    env_settings = load_config(env_file=None)
+    assert env_settings.llm_fast_model == "env-fast"
+    assert env_settings.aux_model_options() == {"model": "env-fast"}
+    assert env_settings.filters.skip_docs is True
+    assert Settings(_env_file=None, llm_fast_model="   ").aux_model_options() == {}
 
 
 def test_secrets_are_redacted(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -61,6 +61,36 @@ _LOCK_NAMES = {
 }
 _GENERATED_DIRS = {"node_modules", "__pycache__", ".venv", "dist", "build", ".pytest_cache"}
 _GENERATED_PATTERNS = ("*.min.js", "*.min.css", "*.map", "*.generated.*", "*_pb2.py")
+_DOC_DIRS = {"docs", "doc"}
+_DOC_SUFFIXES = {".md", ".markdown", ".mdx", ".rst"}
+_TEST_DIRS = {"tests", "test", "__tests__", "__snapshots__", "testdata"}
+_TEST_PATTERNS = (
+    "test_*.py",
+    "*_test.py",
+    "*_test.go",
+    "*_test.rs",
+    "*_tests.rs",
+    "*.test.js",
+    "*.test.jsx",
+    "*.test.ts",
+    "*.test.tsx",
+    "*.test.mjs",
+    "*.test.cjs",
+    "*.spec.js",
+    "*.spec.jsx",
+    "*.spec.ts",
+    "*.spec.tsx",
+    "*.spec.mjs",
+    "*.spec.cjs",
+    "*test.java",
+    "*tests.java",
+    "*test.kt",
+    "*tests.kt",
+    "*test.swift",
+    "*tests.swift",
+    "*_spec.rb",
+    "*.snap",
+)
 _PREFIX = {"context": " ", "added": "+", "removed": "-"}
 
 
@@ -95,6 +125,22 @@ def _default_reason(path: str) -> str | None:
         fnmatch.fnmatchcase(pure.name, pattern) for pattern in _GENERATED_PATTERNS
     ):
         return "generated_file"
+    return None
+
+
+def _optional_default_reason(path: str, config: FilterConfig) -> str | None:
+    pure = PurePosixPath(path.casefold())
+    if config.skip_docs and (
+        pure.suffix in _DOC_SUFFIXES
+        or pure.name == "readme"
+        or any(part in _DOC_DIRS for part in pure.parts[:-1])
+    ):
+        return "doc_file"
+    if config.skip_tests and (
+        any(part in _TEST_DIRS for part in pure.parts[:-1])
+        or any(fnmatch.fnmatchcase(pure.name, pattern) for pattern in _TEST_PATTERNS)
+    ):
+        return "test_file"
     return None
 
 
@@ -184,6 +230,8 @@ def filter_diffs(
             reason = "not_included"
         else:
             reason = next((r for p in paths if (r := _default_reason(p)) is not None), None)
+            if reason is None:
+                reason = _optional_default_reason(diff.path, config)
         if reason is not None:
             skipped.append(SkippedFile(path=diff.path, reason=reason))
         elif len(diff.raw_patch) > config.max_diff_chars:

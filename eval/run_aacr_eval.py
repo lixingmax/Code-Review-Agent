@@ -243,6 +243,7 @@ async def run_cases(cases: list[dict[str, Any]], args: argparse.Namespace) -> in
     manifest = {
         "mode": args.mode,
         "model": settings.llm_model,
+        "fast_model": settings.llm_fast_model,
         "provider": settings.llm_provider,
         "base_url": str(settings.llm_base_url),
         "budget": args.max_tokens_budget,
