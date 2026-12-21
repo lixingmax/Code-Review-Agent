@@ -1,5 +1,8 @@
 # Copy to review_agent.toml. Environment variables and .env take precedence.
 # Put credentials in .env rather than this file.
+# Optional fast/non-reasoning model for auxiliary stages (grouping, planning, compression, critic).
+# Leave unset or blank to reuse LLM_MODEL everywhere.
+# llm_fast_model = ""
 max_tokens_budget = 200000
 max_rounds = 12
 max_review_passes = 2
@@ -16,6 +19,8 @@ enable_critic = true
 include = []
 exclude = []
 max_diff_chars = 100000
+skip_docs = true
+skip_tests = true
 # Sensitive-file blocking is mandatory and is not configurable here.
 
 # Optional external MCP server; no server is launched by loading configuration.

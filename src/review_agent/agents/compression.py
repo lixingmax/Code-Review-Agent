@@ -155,7 +155,9 @@ async def compress_history(
         return history
     try:
         with scope(parent_event_id=event):
-            response = await llm.complete(prompt, [], max_output_tokens=generation_limit)
+            response = await llm.complete(
+                prompt, [], max_output_tokens=generation_limit, **settings.aux_model_options()
+            )
         record_usage(stats, response, estimate)
     except Exception as exc:  # noqa: BLE001 -- preserve original evidence on summarizer failure.
         record_usage(stats, exc, estimate)

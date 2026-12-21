@@ -84,8 +84,10 @@ async def test_small_change_skips_planner() -> None:
     assert not llm.requests
 
 
-@pytest.mark.parametrize("sizes,expected", [([49], False), ([50], True), ([49, 49], False),
-                                           ([49, 51], True), ([50, 50], True)])
+@pytest.mark.parametrize(
+    "sizes,expected",
+    [([99], False), ([100], True), ([99, 99], False), ([99, 101], True), ([100, 100], True)],
+)
 async def test_risk_plan_thresholds_and_raw_diff(sizes: list[int], expected: bool) -> None:
     changed, stats = files(len(sizes)), RunStats()
     for file, size in zip(changed, sizes, strict=True):
@@ -96,13 +98,16 @@ async def test_risk_plan_thresholds_and_raw_diff(sizes: list[int], expected: boo
     if expected:
         request = llm.requests[0]
         assert not request["tools"]
-        assert changed[0].raw_patch in request["messages"][1]["content"]
-        assert "<review_files>" in request["messages"][1]["content"]
+        content = request["messages"][1]["content"]
+        assert changed[0].raw_patch in content
+        assert "<review_files>" in content
+        assert "<other_changed_files>" not in content
+        assert "other.py" not in content
 
 
 async def test_risk_plan_failure_and_low_budget_fail_open() -> None:
     changed, stats = files(1), RunStats()
-    changed[0].insertions = 50
+    changed[0].insertions = 100
     llm = FakeLLM(LLMRequestError("offline", 2, 100, 30))
     assert await plan_review_risks(llm, changed, [], Settings(), stats) == ""
     assert stats.total_tokens == 130 and stats.llm_calls == 2 and not stats.errors
@@ -117,7 +122,7 @@ async def test_pipeline_passes_risk_plan_and_charges_group_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     changed = files(1)
-    changed[0].insertions = 50
+    changed[0].insertions = 100
     llm = FakeLLM(response("Summary: inspect boundary"))
     monkeypatch.setattr(pipeline, "_prepare", lambda *args: (object(), changed, changed, [], []))
     monkeypatch.setattr(pipeline, "_read_rules", lambda repo: "")
@@ -684,3 +689,66 @@ async def test_invalid_compression_keeps_history_and_signals_safe_finish(content
     llm = FakeLLM(LLMResponse(content=content,input_tokens=10,output_tokens=5,finish_reason=finish))
     compact = await compress_history(llm,original,[],Settings(context_window=12000),stats)
     assert compact == original and stats.loop_stop_reason == "compression_limit"
+
+
+async def test_fast_model_routes_all_auxiliary_stages_and_keeps_reviewer_on_main_model() -> None:
+    from review_agent.agents.critic import review_comments
+    from review_agent.models import ResolvedComment
+
+    class RecordingLLM:
+        def __init__(self, *results: LLMResponse) -> None:
+            self.results = list(results)
+            self.models: list[str | None] = []
+            self.limits: list[int] = []
+
+        async def complete(
+            self,
+            messages: Any,
+            tools: Any,
+            *,
+            max_output_tokens: int,
+            model: str | None = None,
+            tool_choice: str | None = None,
+        ) -> LLMResponse:
+            self.models.append(model)
+            self.limits.append(max_output_tokens)
+            return self.results.pop(0)
+
+    settings = Settings(llm_model="deep-think-model", llm_fast_model="fast-aux-model", context_window=12000)
+    changed = files(4)
+    changed[0].insertions = 100
+    changed[0].new_content = "print(undefined)\n"
+    resolved = ResolvedComment(
+        id="c1",
+        path="f0.py",
+        existing_code="print(undefined)",
+        content="undefined name",
+        evidence="ev",
+        severity="high",
+        category="bug",
+        start_line=1,
+        end_line=1,
+        resolution_stage="full_file",
+    )
+    llm = RecordingLLM(
+        response("[[0,1,2,3]]"),
+        response("Summary: check\n1. [high] f0.py: undefined -> code_search undefined"),
+        response("compressed summary"),
+        LLMResponse(tool_calls=[ToolCall("approve_all_comments", "{}")], input_tokens=20, output_tokens=5),
+        LLMResponse(tool_calls=[ToolCall("task_done", '{"summary":"done"}')], input_tokens=20, output_tokens=5),
+    )
+    stats = RunStats()
+    await plan_groups(llm, changed, settings, stats=stats)
+    await plan_review_risks(llm, [changed[0]], ["f1.py"], settings, stats)
+    await compress_history(llm, history(), [], settings, stats)
+    await review_comments(llm, [resolved], [changed[0]], settings, stats=stats)
+    await review_file_group(llm, SimpleNamespace(), [changed[0]], {"f0.py": changed[0]}, settings)
+
+    assert llm.models == [
+        "fast-aux-model",
+        "fast-aux-model",
+        "fast-aux-model",
+        "fast-aux-model",
+        None,
+    ]
+    assert llm.limits[1] <= 1024

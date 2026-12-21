@@ -4,7 +4,7 @@ import json
 import logging
 
 from review_agent.agents.loop import record_usage
-from review_agent.agents.reviewer import format_review_files
+from review_agent.agents.reviewer import format_group_files
 from review_agent.config import Settings
 from review_agent.llm import LLMClient, estimate_tokens
 from review_agent.llm.budget import BudgetClient, remaining_budget
@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 _MAX_FILES_PER_GROUP = 10
 _GROUPING_MIN_FILES = 4
 _GROUPING_BUNDLE_LINE_THRESHOLD = 200
+_PLAN_MIN_SINGLE_FILE_LINES = 100
+_PLAN_MIN_MULTI_FILE_LINES = 200
+_MAX_PLAN_CHARS = 2048
 
 
 async def plan_review_risks(
@@ -27,14 +30,18 @@ async def plan_review_risks(
     stats: RunStats,
 ) -> str:
     """Spend a bounded fraction of this group's budget on optional review guidance."""
+    del all_changed_paths  # Plan strictly against this group's <review_files> only.
     changes = [file.insertions + file.deletions for file in group_files]
-    if not (any(size >= 50 for size in changes) or (len(changes) >= 2 and sum(changes) >= 100)):
+    if not (
+        any(size >= _PLAN_MIN_SINGLE_FILE_LINES for size in changes)
+        or (len(changes) >= 2 and sum(changes) >= _PLAN_MIN_MULTI_FILE_LINES)
+    ):
         emit("plan.skipped", reason="below_threshold")
         return ""
     event = emit("plan.started", paths=[f.path for f in group_files])
     messages = [
         {"role": "system", "content": load_prompt("review_plan_system")},
-        {"role": "user", "content": format_review_files(group_files, all_changed_paths)},
+        {"role": "user", "content": format_group_files(group_files)},
     ]
     estimate = estimate_tokens({"messages": messages, "tools": []})
     remaining = (
@@ -42,7 +49,8 @@ async def plan_review_risks(
         if isinstance(llm, BudgetClient)
         else remaining_budget(settings.max_tokens_budget, stats.total_tokens)
     )
-    bounds = [2048, settings.max_completion_tokens, settings.context_window - estimate]
+    max_plan_tokens = 1024 if settings.llm_fast_model.strip() else 2048
+    bounds = [max_plan_tokens, settings.max_completion_tokens, settings.context_window - estimate]
     if remaining is not None:
         bounds.append(remaining - estimate)
     limit = min(bounds)
@@ -52,10 +60,13 @@ async def plan_review_risks(
         return ""
     try:
         with scope(parent_event_id=event):
-            response = await llm.complete(messages, [], max_output_tokens=limit)
+            response = await llm.complete(
+                messages, [], max_output_tokens=limit, **settings.aux_model_options()
+            )
         record_usage(stats, response, estimate)
-        plan = response.content.strip()[:4096]
-        emit("plan.result", plan=plan, truncated=len(response.content.strip()) > 4096)
+        raw_plan = response.content.strip()
+        plan = raw_plan[:_MAX_PLAN_CHARS]
+        emit("plan.result", plan=plan, truncated=len(raw_plan) > _MAX_PLAN_CHARS)
         return plan
     except Exception as exc:  # noqa: BLE001 -- optional planning must fail open.
         record_usage(stats, exc, estimate)
@@ -168,7 +179,9 @@ async def plan_groups(
         logger.warning("Planner skipped: insufficient context or token budget")
         return _guard(fallback, files, settings.context_window)
     try:
-        response = await llm.complete(messages, [], max_output_tokens=limit)
+        response = await llm.complete(
+            messages, [], max_output_tokens=limit, **settings.aux_model_options()
+        )
         record_usage(stats, response, estimate)
     except Exception as exc:  # noqa: BLE001 -- grouping failure must not lose files.
         record_usage(stats, exc, estimate)

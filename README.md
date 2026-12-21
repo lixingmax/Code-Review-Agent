@@ -6,11 +6,11 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 ![Python >=3.11](https://img.shields.io/badge/Python-%3E%3D3.11-3776AB)
-![Tests: 536 passed](https://img.shields.io/badge/Tests-536_passed-2EA043)
+![Tests: 559 passed](https://img.shields.io/badge/Tests-559_passed-2EA043)
 
 ## 它怎么工作的
 
-1. **只读翻仓**：给模型提供 `file_read`、`code_search`、`file_find`、`file_read_diff` 四个只读工具，底层只调 `git show` / `git grep` / `git ls-tree` / `git diff`，不切分支，不执行任意 shell 命令。`.env`、私钥等敏感文件默认跳过。
+1. **只读翻仓**：给模型提供 `file_read`、`code_search`、`file_find`、`file_read_diff` 四个只读工具，底层只调 `git show` / `git grep` / `git ls-tree` / `git diff`，不切分支，不执行任意 shell 命令。`.env`、私钥等敏感文件强制拦截；`README.md`、`docs/` 文档与 `test_*.py`、`tests/` 测试文件默认跳过（可配置放开）。
 2. **代码算行号**：不让模型自己报行号，只让它摘抄原代码片段，由 [resolver.py](src/review_agent/diff/resolver.py) 匹配出准确行号；Python 修改建议会顺手过一遍语法检查，有问题就降级成纯文本。
 3. **分组与复核**：改动文件较多时先分组并发审查；每轮查出的问题会交给一个独立的 Critic 节点复核并去重，最多跑两遍，没有新问题就提前结束。
 
@@ -40,7 +40,9 @@ cp .env.example .env
 ```dotenv
 LLM_API_KEY=sk-your-key
 LLM_BASE_URL=https://api.openai.com/v1
-LLM_MODEL=deepseek-chat
+LLM_MODEL=deepseek-reasoner
+# 可选：分组、写计划、压缩历史、Critic 复核专用的快模型（留空则复用 LLM_MODEL）
+LLM_FAST_MODEL=deepseek-chat
 LLM_PROVIDER=openai_compat
 
 # 只有发布 GitHub PR 评论或读取 PR 信息时才需要
@@ -112,6 +114,9 @@ uv run review-agent github --repo owner/repo-name --pr 123 --workspace /path/to/
 
 | 配置项 | 环境变量 | 默认值 | 作用 |
 |---|---|---:|---|
+| `llm_fast_model` | `LLM_FAST_MODEL` | `""` | 可选快模型（给分组、计划、压缩、Critic 用，留空则复用主模型） |
+| `filters.skip_docs` | `REVIEW_AGENT_FILTERS__SKIP_DOCS` | `true` | 默认跳过 `README.md`、`*.md`、`docs/` 文档 |
+| `filters.skip_tests` | `REVIEW_AGENT_FILTERS__SKIP_TESTS` | `true` | 默认跳过 `test_*.py`、`*_test.py`、`tests/` 测试文件 |
 | `max_rounds` | `REVIEW_AGENT_MAX_ROUNDS` | `12` | 单组单遍最多调几轮工具 |
 | `max_review_passes` | `REVIEW_AGENT_MAX_REVIEW_PASSES` | `2` | 最多审几遍 |
 | `max_tokens_budget` | `REVIEW_AGENT_MAX_TOKENS_BUDGET` | `0` | 总 token 上限（`0` 表示不限制） |
@@ -180,6 +185,10 @@ python -m pipeline run --stage eval --reviewer ocr \
    最开始把几个角色的长提示词写成 `.py` 里的多行字符串，改一句提示词的 diff 全混在业务逻辑里，跑评测时也很难一眼对应哪次结果用了哪版提示词。
    后来把全部 10 份提示词拆成 `src/review_agent/prompts/*.md` 随包打包，用 `string.Template` 做单次替换（避免 Diff 里的 `$var` 或 `{}` 引发误解析），启动时顺手算好 SHA256 写进运行日志。
 
+7. **进度提示“帮倒忙” + 辅助环节共用慢速思考模型**
+   之前默认把文档和测试文件一起送进审查，节奏器还会在每轮末尾催促“还有哪些文件没调工具读过”——但新建文件和小改动的全部代码早就在开头的 Diff 里给了模型，催促反而逼着模型反复切碎重读；同时分组、写计划、压缩和 Critic 全和主审共用深度思考模型，每次打杂都要干等几十秒。
+   后来改成默认跳过文档和测试文件（可开关）、去掉未读文件催促（平时静默，只在临近轮数/预算上限或连续空搜时刹车）并补上重复搜索拦截；同时新增可选 `LLM_FAST_MODEL` 把四个辅助环节切给快模型，并提高 `PLAN_TASK` 触发门槛、只看本组改动。
+
 ## 项目目录与测试
 
 ```text
@@ -208,7 +217,7 @@ uv run pytest -q
 - **审查过程可视化**：基于现有的 `events.jsonl` 和实时回调，做一个轻量 Web 看板，直观看到 Agent 每轮在翻什么文件、怎么定位到问题。
 - **减少第二遍重复读取**：把第一遍已经查过的文件清单传给第二遍，并收紧第二遍的轮次上限，减少没有新问题时的重复消耗。
 - **更精准的只读符号跳转**：增加轻量的定义/引用跳转工具，减少纯文本搜索来回翻文件的轮次。
-- **按任务路由不同模型**：分组、压缩等辅助步骤用便宜快的模型，核心审查和 Critic 复核用推理更强的模型，压低单次 PR 成本。
+- **多厂商统一思考档位控制**：目前已经支持用 `LLM_MODEL` / `LLM_FAST_MODEL` 两个模型名区分主审与辅助环节；后续计划在 `LLMProviderFactory` 和适配器层补上统一的思考档位参数（如不思考/轻思考/深思考），由各厂商适配器翻译成各自私有参数，并在网关层遇到不支持该参数的端点（HTTP 400/422）时自动降级重试。
 
 ## License
 

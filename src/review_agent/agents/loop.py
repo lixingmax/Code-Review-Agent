@@ -2,7 +2,7 @@
 
 import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
@@ -204,7 +204,6 @@ async def run_agent_loop(
     *,
     stats: RunStats | None = None,
     context_hook: ContextHook | None = None,
-    review_paths: Sequence[str] = (),
 ) -> RunStats:
     """Run bounded exploration with frozen prompts, window compression and calm pacing."""
     stats = stats if stats is not None else RunStats()
@@ -216,7 +215,7 @@ async def run_agent_loop(
     frozen = deepcopy(history[:2])
     failures: dict[str, int] = {}
     blocked: set[str] = set()
-    pacer = LoopPacer(review_paths=tuple(review_paths))
+    pacer = LoopPacer()
     compression_tracker = CompressionTracker()
     rounds = 0
     started = False
@@ -241,7 +240,7 @@ async def run_agent_loop(
             )
             if compressed is not history:
                 history = compressed
-                pacer.reset_reads()
+                pacer.reset_cache()
         final_tools = registry.schemas(["submit_comment", "task_done"])
         remaining = (
             llm.remaining
@@ -377,7 +376,7 @@ async def run_agent_loop(
                     notice = (
                         None
                         if grace
-                        else pacer.intercept_duplicate_read(call.name, arguments, rounds)
+                        else pacer.intercept_duplicate_call(call.name, arguments, rounds)
                     )
                     if notice is not None:
                         emit("tool.deduplicated", tool_call_id=call.id, name=call.name)
@@ -393,7 +392,6 @@ async def run_agent_loop(
                             )
                             with scope(parent_event_id=dispatch_id):
                                 result = await registry.execute(call.name, arguments)
-                        pacer.mark_inspected(call.name, arguments)
                 failed = _failed(result)
                 if failed:
                     if len(result) > 2048:
@@ -413,7 +411,7 @@ async def run_agent_loop(
                 else:
                     failures[call.name] = 0
                     if arguments is not None and not deduplicated:
-                        pacer.record_read(call.name, arguments, result, rounds)
+                        pacer.record_call(call.name, arguments, result, rounds)
                     done = call.name == "task_done"
                     if done and not grace:
                         stats.loop_stop_reason = "task_done"

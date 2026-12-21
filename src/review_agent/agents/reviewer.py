@@ -25,6 +25,12 @@ def _format_file_sections(files: list[FileDiff], all_changed_paths: list[str]) -
     return others, blocks
 
 
+def format_group_files(files: list[FileDiff]) -> str:
+    """Frame only this group's untrusted diffs without other changed PR paths."""
+    _, blocks = _format_file_sections(files, [])
+    return f"<review_files>\n{blocks}\n</review_files>"
+
+
 def format_review_files(files: list[FileDiff], all_changed_paths: list[str]) -> str:
     """Frame untrusted diffs while preserving their original indentation and newlines."""
     others, blocks = _format_file_sections(files, all_changed_paths)
@@ -104,6 +110,5 @@ async def review_file_group(
         review_messages(files, diff_map, review_plan=review_plan, prior_findings=prior_findings),
         settings,
         stats=stats,
-        review_paths=[file.path for file in files],
     )
     return collector.comments, stats

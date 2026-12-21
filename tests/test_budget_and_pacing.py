@@ -239,7 +239,7 @@ async def test_compression_uses_full_completion_limit_and_fails_soft_below_hard_
     assert stats.loop_stop_reason == "compression_limit"
 
 
-async def test_calm_progress_tracks_uninspected_files_and_preserves_cache_prefix() -> None:
+async def test_calm_progress_stays_silent_early_and_preserves_cache_prefix() -> None:
     registry, collector, _ = _make_registry(search_results=[[{"path": "pkg/a.py", "line": 1, "text": "x"}]])
     llm = ScriptedLLM(
         LLMResponse(
@@ -253,19 +253,15 @@ async def test_calm_progress_tracks_uninspected_files_and_preserves_cache_prefix
         LLMResponse(tool_calls=[_call("file_read", path="pkg/b.py", start_line=1, end_line=20)], input_tokens=600, output_tokens=100),
         LLMResponse(tool_calls=[_call("task_done", summary="done")], input_tokens=700, output_tokens=50),
     )
-    settings = Settings(max_rounds=4, max_tokens_budget=10000)
-    stats = await run_agent_loop(
-        llm, registry, _MESSAGES, settings, review_paths=["pkg/a.py", "pkg/b.py"]
-    )
+    settings = Settings(max_rounds=10, max_tokens_budget=10000)
+    stats = await run_agent_loop(llm, registry, _MESSAGES, settings)
     assert not stats.errors and collector.done
-    # Round 1 directory search must NOT mark pkg/b.py inspected.
+    # Early rounds must stay completely silent — no "Uninspected review files" nagging.
     round1_tool = llm.requests[1]["messages"][-1]["content"]
-    assert "[Review progress: round 1/4;" in round1_tool
-    assert "Uninspected review files: pkg/b.py." in round1_tool
-    # Round 2 is 2 rounds from cap (2/4 -> 2 left): calm wrap-up reminder, pkg/b.py now inspected.
     round2_tool = llm.requests[2]["messages"][-1]["content"]
-    assert "round 2/4; 2 exploration round(s) left" in round2_tool
-    assert "Uninspected review files" not in round2_tool
+    assert "[Review progress:" not in round1_tool
+    assert "[Review progress:" not in round2_tool
+    assert "Uninspected review files" not in round1_tool
     # Prompt cache prefix invariant: messages from request[1] are unchanged at the start of request[2].
     assert llm.requests[2]["messages"][: len(llm.requests[1]["messages"])] == llm.requests[1]["messages"]
 
@@ -371,7 +367,7 @@ async def test_planner_and_critic_do_not_divide_budget_by_max_attempts() -> None
             for i in range(4)
         )
     )
-    files[0].insertions = 60
+    files[0].insertions = 100
     files[0].new_content = "a=2\n"
     llm = ScriptedLLM(
         LLMResponse(content="Summary: check\n1. [high] f0.py", input_tokens=50, output_tokens=20),
@@ -506,17 +502,67 @@ def test_pacer_treats_compact_no_matches_as_empty_search() -> None:
     )
 
 
-def test_pacer_stays_quiet_in_early_rounds_when_all_files_inspected() -> None:
-    from review_agent.agents.pacing import LoopPacer
+def test_pacer_stays_quiet_in_early_rounds_and_brakes_near_limits() -> None:
+    from review_agent.agents.pacing import LoopPacer, _normalize
 
-    pacer = LoopPacer(review_paths=("a.py",))
-    pacer.mark_inspected("file_read", {"path": "a.py"})
-    assert (
-        pacer.progress_note(rounds=3, max_rounds=25, total_tokens=40000, budget=400000)
-        == ""
-    )
+    assert _normalize(".gitignore") == ".gitignore"
+    assert _normalize("./.github\\workflows\\ci.yml") == ".github/workflows/ci.yml"
+    assert _normalize("././src/a.py") == "src/a.py"
+
+    pacer = LoopPacer()
+    assert pacer.progress_note(rounds=3, max_rounds=25, total_tokens=40000, budget=400000) == ""
+    assert pacer.progress_note(rounds=22, max_rounds=30, total_tokens=0, budget=0) == ""
+    late_long = pacer.progress_note(rounds=23, max_rounds=30, total_tokens=0, budget=0)
+    assert "7 exploration round(s) left" in late_long and "wrap up" in late_long
     assert "budget used 80%" in pacer.progress_note(
         rounds=5, max_rounds=25, total_tokens=320000, budget=400000
+    )
+
+
+async def test_duplicate_code_search_is_intercepted_and_counts_toward_empty_rounds(
+    tmp_path: Path,
+) -> None:
+    registry, collector, _ = _make_registry(
+        search_results=[
+            [{"path": "a.py", "line": 1, "text": "def foo():"}],
+            [{"path": "b.py", "line": 2, "text": "foo()"}],
+        ]
+    )
+    llm = ScriptedLLM(
+        LLMResponse(
+            tool_calls=[_call("code_search", query="Foo", path_prefix="./pkg")],
+            input_tokens=50,
+            output_tokens=20,
+        ),
+        # Identical normalized case-insensitive literal search -> intercepted!
+        LLMResponse(
+            tool_calls=[_call("code_search", query="foo", path_prefix="pkg")],
+            input_tokens=50,
+            output_tokens=20,
+        ),
+        # Different prefix -> NOT intercepted.
+        LLMResponse(
+            tool_calls=[_call("code_search", query="foo", path_prefix="other")],
+            input_tokens=50,
+            output_tokens=20,
+        ),
+        LLMResponse(
+            tool_calls=[_call("task_done", summary="done")],
+            input_tokens=50,
+            output_tokens=20,
+        ),
+    )
+    report = ReviewReport()
+    settings = Settings(max_rounds=8, trace_dir=tmp_path)
+    with record_run(settings, report):
+        stats = await run_agent_loop(llm, registry, _MESSAGES, settings)
+    assert not stats.errors and collector.done
+    assert "Already ran identical code_search" in llm.requests[2]["messages"][-1]["content"]
+    assert '"duplicate_search": true' in llm.requests[2]["messages"][-1]["content"]
+    events, _ = read_events(Path(report.stats.trace_path) / "events.jsonl")
+    assert any(
+        event.type == "tool.deduplicated" and event.payload.get("name") == "code_search"
+        for event in events
     )
 
 
